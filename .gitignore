@@ -1,6 +1,33 @@
-data
+# ---------- Secrets / environment ----------
 .env
+.env.*
+!.env.example
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- Virtual environments ----------
+venv/
+.venv/
+
+# ---------- Local data / vector store ----------
+data
+qdrant_storage/
+.qdrant/
+
+# ---------- IDE / OS ----------
+.idea/
+.vscode/
+.DS_Store
+
+# ---------- Local notes / AI assistant context ----------
 notes.txt
-venv
 changes
 presentation
+CLAUDE.md
+.claude/

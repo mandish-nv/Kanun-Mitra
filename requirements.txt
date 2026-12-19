@@ -1,9 +1,29 @@
-streamlit
-requests
-python-dotenv
-langchain-community
-langchain-core
-pypdf
-qdrant-client
-sentence-transformers
-pymupdf4llm
+# Python >= 3.10 (3.11 recommended)
+
+# --- UI ---
+streamlit>=1.40
+
+# --- Config ---
+python-dotenv>=1.0
+
+# --- RAG orchestration ---
+langgraph>=0.2
+langchain-core>=0.3
+langchain-community>=0.3
+langchain-text-splitters>=0.3
+langchain-huggingface>=0.1
+
+# --- Vector DB & embeddings ---
+qdrant-client>=1.10
+fastembed>=0.4
+sentence-transformers>=3.0
+
+# --- Document parsing ---
+pymupdf4llm>=0.0.17
+
+# --- LLM providers ---
+google-genai>=1.0
+ollama>=0.4
+
+# --- Dev / tests ---
+pytest>=8.0
