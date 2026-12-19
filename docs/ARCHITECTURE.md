@@ -36,7 +36,7 @@ graph TD
 
 ## 2. Module dependency graph
 
-Arrows point from importer to imported module. There are no cycles: `config` is the leaf that everything depends on, and the UI layer sits on top.
+Arrows point from importer to imported module. There are no cycles. `config.settings`, `config.prompts` and `llm.retry` are leaves, and the UI layer sits on top.
 
 ```mermaid
 graph BT
@@ -55,11 +55,14 @@ graph BT
     qa["rag.qa"] --> search
     qa --> client
     qa --> prompts
+    qa --> resources
     rules["rag.rule_generator"] --> search
     rules --> client
     rules --> irules
+    rules --> resources
     graph_["rag.graph"] --> qa
     ingestion["ingestion.pipeline"] --> resources
+    ingestion --> settings
     auth["auth.authentication"] --> settings
     components["ui.components"] --> auth
     chat["ui.chat"] --> graph_
@@ -110,7 +113,7 @@ graph BT
 - `admin` uploads go to `ORGANIZATION_COLLECTION_NAME`; every other role goes to `COLLECTION_NAME`.
 - If the collection doesn't exist, it is created with named vectors `dense_vector` (384, cosine) and `sparse_vector`, plus integer payload indexes.
 - The next `file_chunk_id` / `global_chunk_id` come from the point with the highest `file_chunk_id` (ordered scroll).
-- Each PDF is converted to Markdown page by page. The pipeline records where each page starts, so every chunk is mapped back to its real 1-based page.
+- Each PDF is converted to Markdown page by page. The pipeline records where each page starts, so every chunk is mapped back to the 1-based page it **starts** on. Chunks are located with a multi-line, whitespace-tolerant match, so repeated boilerplate doesn't confuse the mapping. A chunk that crosses a page boundary is stored under its starting page only.
 
 ### 4.4 LLM provider routing
 `llm.client.generate(prompt, ..., provider=None)` returns an `LLMResponse(text, provider)`.
@@ -141,7 +144,15 @@ Point payload:
 | `global_chunk_id` | int (indexed) | Per-document index |
 | `file_chunk_id` | int (indexed) | Continuous chunk sequence across the collection |
 
-## 6. Conventions
+## 6. Known limitations / backlog
+- Pages check only that someone is logged in, not their role: `ROLE_PAGES` hides sidebar links, but a direct URL still opens the page.
+- Demo users have plain-text passwords, and default users are created if `resources/users.json` is missing.
+- `chat_history` is passed into the pipeline but not used in prompts.
+- `developer` uploads go to the legal collection (only `admin` goes to the organization collection).
+- Ingestion upserts one point per chunk; batching would be much faster.
+- Logout clears `messages` but not `organization_messages` / `generated_rules`.
+
+## 7. Conventions
 - `app.py` and `pages/` stay at the repo root because Streamlit discovers pages relative to the entrypoint. Business logic lives in `kanun_mitra/`.
 - Paths are resolved from `config.settings.PROJECT_ROOT`, never from the current working directory.
 - Heavy resources load lazily and are cached (`st.cache_resource` for the Qdrant client, module-level singletons for the models).

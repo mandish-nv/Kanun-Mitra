@@ -16,7 +16,7 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 | ⚙️ **Rule Generator** | Builds a structured rule book for an industry from retrieved laws, industry mandates and custom requirements, then runs an automated compliance audit. |
 | 🔐 **Role-based access** | `user`, `employee`, `admin` and `developer` roles see different pages. |
 | 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. Admins and developers can switch provider from the sidebar. |
-| 🎯 **Page filtering** | Queries such as "what does page 10 say" are restricted to that page with a Qdrant payload filter. |
+| 🎯 **Page filtering** | Queries such as "what does page 10 say" are restricted to chunks that start on that page, using a Qdrant payload filter. |
 
 ## Technology stack
 
@@ -123,6 +123,8 @@ The mode comes from `LLM_PROVIDER` in `.env`. Admins and developers can override
 
 ### Roles, pages and collections
 
+> The table shows which pages appear in each role's sidebar. Pages do **not** yet enforce the role on direct URL access (see the backlog in docs/ARCHITECTURE.md).
+
 | Role | Legal Assistant | Organization Assistant | Document Ingestion | Rule Generator | LLM selector |
 |---|:-:|:-:|:-:|:-:|:-:|
 | `user` | ✅ | | | | |
@@ -189,7 +191,7 @@ The first run downloads the embedding and re-ranking models from Hugging Face.
 ```bash
 docker run -p 6333:6333 -v "$(pwd)/qdrant_storage:/qdrant/storage" qdrant/qdrant
 ```
-No Docker? Set `QDRANT_PATH=./qdrant_storage` in `.env` to use Qdrant's embedded local mode.
+No Docker? Set `QDRANT_PATH=./qdrant_storage` in `.env` to use Qdrant's embedded local mode. Embedded mode locks its folder to one process, and payload indexes have no effect there, so use it for development only.
 
 ### 4. (Optional) Set up Ollama as a local fallback
 ```bash

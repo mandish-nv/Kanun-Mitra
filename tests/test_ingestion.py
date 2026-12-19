@@ -104,3 +104,21 @@ def test_uploaded_file_objects_keep_original_name(qdrant, make_pdf):
 
     pipeline.ingest_documents_to_qdrant([Upload()], user_role="user")
     assert {p["source_file"] for p in _all_points(qdrant, settings.COLLECTION_NAME)} == {"Companies_Act.pdf"}
+
+
+def test_repeated_boilerplate_keeps_correct_pages(qdrant, make_pdf):
+    """Chunks starting with a line that repeats across pages must not map to an earlier page."""
+    boiler = "The employer shall maintain records as prescribed."
+    pages = [
+        ("# Chapter {p} Heading\n".format(p=p) if p in (1, 3) else "")
+        + "\n".join(boiler if i % 5 == 0 else f"P{p}MARK clause {i} about working hours and leave entitlements." for i in range(30))
+        for p in range(1, 6)
+    ]
+    pipeline.ingest_documents_to_qdrant([str(make_pdf(pages))], user_role="user")
+    payloads = _all_points(qdrant, settings.COLLECTION_NAME)
+    wrong = []
+    for p in payloads:
+        marks = {int(m) for m in re.findall(r"P(\d+)MARK", p["chunk"])}
+        if marks and p["page_number"] not in marks:
+            wrong.append((p["page_number"], sorted(marks), p["chunk"][:40]))
+    assert not wrong, f"{len(wrong)}/{len(payloads)} chunks mapped to the wrong page: {wrong}"

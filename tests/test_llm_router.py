@@ -74,3 +74,14 @@ def test_explicit_override_beats_env(providers, monkeypatch):
 
 def test_unknown_provider_resolves_to_auto():
     assert client.resolve_provider("nonsense") == "auto"
+
+
+def test_gemini_empty_response_raises(monkeypatch):
+    from types import SimpleNamespace
+
+    from kanun_mitra.llm import gemini
+
+    fake = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(text=None)))
+    monkeypatch.setattr(gemini, "get_client", lambda: fake)
+    with pytest.raises(RuntimeError, match="empty response"):
+        gemini.generate("hi")

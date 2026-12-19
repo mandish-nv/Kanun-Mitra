@@ -80,6 +80,7 @@ class Authentication:
             st.session_state.messages = []
         # Drop any per-session LLM provider override (admin/developer only)
         st.session_state.pop('llm_provider', None)
+        st.session_state.pop('_llm_provider_widget', None)
         
         # Redirecting to the main entry point (app.py)
         st.switch_page("app.py")

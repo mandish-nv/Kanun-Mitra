@@ -61,7 +61,12 @@ def pdf_to_markdown_with_pages(pdf_file: Any) -> Tuple[str, List[int], List[int]
 
     Returns (full_markdown, page_start_offsets, page_numbers), where page numbers are 1-based.
     """
-    page_chunks = pymupdf4llm.to_markdown(_open_pdf(pdf_file), page_chunks=True)
+    source = _open_pdf(pdf_file)
+    try:
+        page_chunks = pymupdf4llm.to_markdown(source, page_chunks=True)
+    finally:
+        if isinstance(source, pymupdf.Document):
+            source.close()
     parts, starts, numbers = [], [], []
     offset = 0
     for i, page in enumerate(page_chunks):
@@ -73,20 +78,33 @@ def pdf_to_markdown_with_pages(pdf_file: Any) -> Tuple[str, List[int], List[int]
     return "".join(parts), starts, numbers
 
 
-def locate_chunk(full_text: str, chunk: str, cursor: int = 0) -> int:
+def locate_chunk(full_text: str, chunk: str, cursor: int = 0, probe_chars: int = 200) -> int:
     """
-    Find where `chunk` starts in `full_text` (searching from `cursor`).
+    Find where `chunk` starts in `full_text` (searching from `cursor` first).
 
-    Header splitting rewrites whitespace, so we match on the chunk's first non-empty line.
-    Returns -1 if not found.
+    Header splitting rewrites whitespace between lines, so the chunk's first lines
+    (up to ~`probe_chars` characters) are matched with flexible whitespace. Using several
+    lines keeps the match unique even when a page starts with boilerplate that repeats
+    elsewhere. Falls back to the first line alone. Returns -1 if not found.
     """
-    probe = next((ln.strip() for ln in chunk.splitlines() if ln.strip()), "")[:80]
-    if not probe:
+    lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+    if not lines:
         return -1
-    pos = full_text.find(probe, cursor)
-    if pos == -1:
-        pos = full_text.find(probe)
-    return pos
+
+    probe_lines, total = [], 0
+    for ln in lines:
+        probe_lines.append(ln)
+        total += len(ln)
+        if total >= probe_chars:
+            break
+    pattern = re.compile(r"\s*".join(re.escape(ln) for ln in probe_lines))
+    match = pattern.search(full_text, cursor) or pattern.search(full_text)
+    if match:
+        return match.start()
+
+    first = lines[0][:80]
+    pos = full_text.find(first, cursor)
+    return pos if pos != -1 else full_text.find(first)
 
 
 def page_for_offset(page_starts: List[int], page_numbers: List[int], pos: int) -> int:
@@ -100,7 +118,7 @@ def page_for_offset(page_starts: List[int], page_numbers: List[int], pos: int) -
 def _get_last_offsets(client, collection_name: str) -> Tuple[int, int]:
     """Return (next global_chunk_id, next file_chunk_id) from the highest file_chunk_id stored."""
     info = client.get_collection(collection_name=collection_name)
-    if not info.points_count:
+    if info.points_count == 0:
         return 0, 0
     try:
         res, _ = client.scroll(

@@ -57,4 +57,7 @@ def generate(
         )
 
     response = _execute_with_retry(_api_call)
+    if not response.text:
+        # e.g. safety block / empty candidate: treat as failure so auto mode can fall back
+        raise RuntimeError("Gemini returned an empty response (possibly blocked).")
     return response.text

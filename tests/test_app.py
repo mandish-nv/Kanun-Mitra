@@ -28,3 +28,33 @@ def test_bad_credentials_show_error():
 def test_good_credentials_set_session():
     at = _login("admin1", "admin123")
     assert at.session_state["user"] == {"username": "admin1", "role": "admin"}
+
+
+def _page_as(role):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.session_state["user"] = {"username": role, "role": role}
+    at.switch_page("pages/Legal_Assistant.py")
+    return at.run()
+
+
+def test_llm_selector_only_for_admin_and_developer():
+    for role, expected in [("user", 0), ("employee", 0), ("admin", 1), ("developer", 1)]:
+        at = _page_as(role)
+        assert not at.exception
+        assert len(at.sidebar.selectbox) == expected, role
+
+
+def test_llm_selector_consecutive_changes_and_page_switch():
+    at = _page_as("developer")
+    at.sidebar.selectbox[0].select("ollama").run()
+    assert at.session_state["llm_provider"] == "ollama"
+    at.sidebar.selectbox[0].select("auto").run()  # immediately after, no intervening rerun
+    assert at.session_state["llm_provider"] == "auto"
+    assert at.sidebar.selectbox[0].value == "auto"
+
+    at.switch_page("pages/Rule_Generator.py")
+    at.run()
+    assert at.sidebar.selectbox[0].value == "auto"
+
+    at.sidebar.selectbox[0].select("default").run()
+    assert at.session_state["llm_provider"] is None

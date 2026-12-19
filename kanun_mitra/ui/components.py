@@ -86,19 +86,30 @@ LLM_SELECTOR_ROLES = {"admin", "developer"}
 _DEFAULT_OPTION = "default"
 
 
+_WIDGET_KEY = "_llm_provider_widget"
+
+
+def _sync_llm_provider():
+    choice = st.session_state.get(_WIDGET_KEY, _DEFAULT_OPTION)
+    st.session_state["llm_provider"] = None if choice == _DEFAULT_OPTION else choice
+
+
 def _render_llm_provider_selector():
     st.divider()
     st.caption("LLM")
     options = [_DEFAULT_OPTION, *settings.LLM_PROVIDERS]
+    # `llm_provider` is the source of truth; seed the keyed widget from it on every run so the
+    # choice survives page switches (widget state is dropped when a page doesn't render it).
     current = st.session_state.get("llm_provider") or _DEFAULT_OPTION
-    choice = st.selectbox(
+    st.session_state[_WIDGET_KEY] = current if current in options else _DEFAULT_OPTION
+    st.selectbox(
         "LLM provider",
         options=options,
-        index=options.index(current) if current in options else 0,
+        key=_WIDGET_KEY,
+        on_change=_sync_llm_provider,
         format_func=lambda o: f"Default (.env: {settings.LLM_PROVIDER})" if o == _DEFAULT_OPTION else o,
         help="auto = Gemini, falling back to local Ollama when Gemini is unavailable.",
     )
-    st.session_state["llm_provider"] = None if choice == _DEFAULT_OPTION else choice
 
 
 def get_llm_provider_override(user: Optional[dict]) -> Optional[str]:
