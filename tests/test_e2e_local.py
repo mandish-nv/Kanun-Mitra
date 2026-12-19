@@ -39,11 +39,13 @@ def test_ingest_query_and_rules_with_ollama(local_stack, make_pdf):
     from kanun_mitra.rag.graph import run_rag_with_graph
     from kanun_mitra.rag.rule_generator import generate_compliant_rules
 
+    # Each page is longer than one chunk (600 chars) so chunks don't span pages.
+    filler = "\n".join(f"General provision {i} applies to employers and workers alike." for i in range(12))
     pdf = make_pdf(
         [
-            "Labour Act 2074\nSection 28: Working hours shall not exceed 8 hours a day\nand 48 hours a week for any worker.",
-            "Section 37: Overtime must be paid at 150 percent\nof the regular wage rate.",
-            "Section 45: Every worker is entitled to 98 days of maternity leave,\n60 days of which are paid.",
+            "Labour Act 2074\nSection 28: Working hours shall not exceed 8 hours a day\nand 48 hours a week for any worker.\n" + filler,
+            "Section 37: Overtime must be paid at 150 percent\nof the regular wage rate.\n" + filler,
+            "Section 45: Every worker is entitled to 98 days of maternity leave,\n60 days of which are paid.\n" + filler,
         ],
         name="labour_act.pdf",
     )
@@ -52,8 +54,8 @@ def test_ingest_query_and_rules_with_ollama(local_stack, make_pdf):
     answer, docs, timings, refined = run_rag_with_graph("How many days of maternity leave are given?", [], collection_name=settings.COLLECTION_NAME)
     print("\nANSWER:\n", answer[:800], "\nTIMINGS:", timings, "\nREFINED:", refined)
     assert timings["llm_provider"] == "ollama"
-    assert docs and any("98" in d["chunk"] for d in docs)
-    assert any(d["page_number"] == 3 for d in docs if "98" in d["chunk"])
+    hits = [d for d in docs if "98 days" in d["chunk"]]
+    assert hits and all(d["page_number"] == 3 for d in hits)
     assert "98" in answer
 
     page_answer, page_docs, _, _ = run_rag_with_graph("What does page 2 say?", [], collection_name=settings.COLLECTION_NAME)
