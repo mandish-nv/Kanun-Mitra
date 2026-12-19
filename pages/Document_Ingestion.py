@@ -1,8 +1,7 @@
 import streamlit as st
-import tempfile
-import os
-from ingestion_pipeline import ingest_documents_to_qdrant
-from utils.ui_components import init_page
+
+from kanun_mitra.ingestion.pipeline import ingest_documents_to_qdrant
+from kanun_mitra.ui.components import init_page
 
 user_info = init_page("Document Ingestion")
 
@@ -30,22 +29,11 @@ if uploaded_files:
             # Pass the user role to the ingestion function
             user_role = user_info.get("role", "user").lower()
             
-            # Note: Your ingestion_pipeline expects a list of file objects or paths
-            # In your current script, you are looping and sending paths. 
-            # I will keep your loop logic but pass the role.
-            
-            for uploaded_file in uploaded_files:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-                    tmp.write(uploaded_file.getvalue())
-                    tmp_path = tmp.name
-                
-                try:
-                    # Added user_role argument
-                    ingest_documents_to_qdrant(tmp_path, user_role=user_role)
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-            
+            # Uploaded files are passed straight through (no temp files), so the
+            # original filenames are stored as `source_file` and all files share
+            # one continuous chunk-id sequence.
+            ingest_documents_to_qdrant(list(uploaded_files), user_role=user_role)
+
             st.success(f"Processed {len(uploaded_files)} files!")
             
 # if uploaded_file:

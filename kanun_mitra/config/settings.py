@@ -1,0 +1,85 @@
+"""
+Runtime settings for Kanun Mitra.
+
+Every value can be overridden through environment variables (loaded from `.env`).
+Defaults match the original hard-coded configuration.
+"""
+import logging
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# ---------------- PATHS ----------------
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RESOURCES_DIR = PROJECT_ROOT / "resources"
+ASSETS_DIR = PROJECT_ROOT / "assets"
+RULES_DIR = RESOURCES_DIR / "rules"
+USERS_FILE = RESOURCES_DIR / "users.json"
+
+# Setup Logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+# Load environment variables (project-root .env, regardless of CWD)
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except (TypeError, ValueError):
+        logging.warning(f"Invalid integer for {name}; using default {default}.")
+        return default
+
+
+# ---------------- API KEYS ----------------
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+# ---------------- QDRANT CONFIG ----------------
+COLLECTION_NAME = os.getenv("COLLECTION_NAME", "pdf_rag_hybrid_collection")
+ORGANIZATION_COLLECTION_NAME = os.getenv("ORGANIZATION_COLLECTION_NAME", "organization_collection")
+QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
+QDRANT_PORT = _env_int("QDRANT_PORT", 6333)
+QDRANT_URL = os.getenv("QDRANT_URL") or f"http://{QDRANT_HOST}:{QDRANT_PORT}"
+# Optional: path for embedded/local Qdrant (no server needed). Takes precedence over QDRANT_URL.
+QDRANT_PATH = os.getenv("QDRANT_PATH") or None
+
+# Dense Configuration (all-MiniLM-L6-v2)
+DENSE_MODEL_NAME = os.getenv("DENSE_MODEL_NAME", "all-MiniLM-L6-v2")
+VECTOR_SIZE = 384
+DENSE_VECTOR_NAME = "dense_vector"
+
+# Sparse Configuration
+SPARSE_MODEL_NAME = "Qdrant/bm25"
+SPARSE_VECTOR_NAME = "sparse_vector"
+
+# ---------------- RERANKING CONFIG ----------------
+# Using a standard Cross-Encoder for high-accuracy re-ranking
+RERANK_MODEL_NAME = os.getenv("RERANK_MODEL_NAME", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+TOP_K_RERANK = 10  # Number of docs to pass to LLM after re-ranking
+
+# ---------------- LLM CONFIG ----------------
+# Provider selection: "auto" (Gemini, falling back to Ollama), "gemini", or "ollama"
+LLM_PROVIDERS = ("auto", "gemini", "ollama")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
+if LLM_PROVIDER not in LLM_PROVIDERS:
+    logging.warning(f"Unknown LLM_PROVIDER '{LLM_PROVIDER}'; falling back to 'auto'.")
+    LLM_PROVIDER = "auto"
+
+# Gemini
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash-lite")
+
+# Ollama (local fallback)
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+# No default model: set OLLAMA_MODEL in .env to any model you have pulled (`ollama list`).
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
+OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192)
+OLLAMA_TIMEOUT = _env_int("OLLAMA_TIMEOUT", 300)
+
+# Generation Configs exposed for control
+GEN_CONFIG = {
+    "temperature": 0.2,
+    "top_p": 0.95,
+    "top_k": 40,
+    "max_output_tokens": 8192, # not used
+}

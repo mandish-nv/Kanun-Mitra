@@ -1,5 +1,10 @@
+"""Shared page scaffolding: page config, auth guard, role-based sidebar navigation."""
+from typing import Optional
+
 import streamlit as st
-from utils.auth import Authentication
+
+from kanun_mitra.auth import Authentication
+from kanun_mitra.config import settings
 
 ROLE_PAGES = {
     "user": [
@@ -70,4 +75,34 @@ def init_page(title):
         for page_path, label in allowed_pages:
             st.page_link(page_path, label=label)
 
+        if role in LLM_SELECTOR_ROLES:
+            _render_llm_provider_selector()
+
     return user
+
+
+# ---- LLM provider override (admin/developer only) ----
+LLM_SELECTOR_ROLES = {"admin", "developer"}
+_DEFAULT_OPTION = "default"
+
+
+def _render_llm_provider_selector():
+    st.divider()
+    st.caption("LLM")
+    options = [_DEFAULT_OPTION, *settings.LLM_PROVIDERS]
+    current = st.session_state.get("llm_provider") or _DEFAULT_OPTION
+    choice = st.selectbox(
+        "LLM provider",
+        options=options,
+        index=options.index(current) if current in options else 0,
+        format_func=lambda o: f"Default (.env: {settings.LLM_PROVIDER})" if o == _DEFAULT_OPTION else o,
+        help="auto = Gemini, falling back to local Ollama when Gemini is unavailable.",
+    )
+    st.session_state["llm_provider"] = None if choice == _DEFAULT_OPTION else choice
+
+
+def get_llm_provider_override(user: Optional[dict]) -> Optional[str]:
+    """Return the session's provider override, honoured only for admin/developer roles."""
+    if not user or user.get("role", "").lower() not in LLM_SELECTOR_ROLES:
+        return None
+    return st.session_state.get("llm_provider")

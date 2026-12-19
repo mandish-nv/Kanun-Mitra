@@ -1,8 +1,12 @@
+"""LangGraph pipeline: refine_query -> retrieve_docs (search + RRF + re-rank + generate) -> final_answer."""
 import time
-from langgraph.graph import StateGraph, END
 from dataclasses import dataclass, field
-from typing import List, Dict, Any
-import rag_query
+from typing import Any, Dict, List, Optional
+
+from langgraph.graph import END, StateGraph
+
+from kanun_mitra.rag import qa
+
 
 @dataclass
 class RAGState:
@@ -23,10 +27,13 @@ def refine_query_node(state: dict) -> dict:
     start = time.time()
     
     # Returns a List[str] containing original + generated queries
-    refined_list = rag_query.generate_refined_query(state["user_query"])
+    meta: Dict[str, Any] = {}
+    refined_list = qa.generate_refined_query(state["user_query"], llm_provider=state.get("llm_provider"), meta=meta)
     state["refined_queries"] = refined_list
 
     state["timings"]["refine_query_ms"] = (time.time() - start) * 1000
+    if meta.get("llm_provider"):
+        state["timings"]["llm_provider"] = meta["llm_provider"]
     return state
 
 
@@ -36,17 +43,22 @@ def retrieve_docs_node(state: dict) -> dict:
     """
     start = time.time()
 
-    answer, docs = rag_query.query_qdrant_rag(
+    meta: Dict[str, Any] = {}
+    answer, docs = qa.query_qdrant_rag(
         user_query=state["user_query"],
         chat_history=state["chat_history"] or [],
         refined_queries=state["refined_queries"],
-        collection_name=state.get("collection_name") 
+        collection_name=state.get("collection_name"),
+        llm_provider=state.get("llm_provider"),
+        meta=meta,
     )
 
     state["answer"] = answer
     state["retrieved_docs"] = docs
 
     state["timings"]["retrieve_and_gen_ms"] = (time.time() - start) * 1000
+    if meta.get("llm_provider"):
+        state["timings"]["llm_provider"] = meta["llm_provider"]
     return state
 
 
@@ -81,9 +93,15 @@ rag_graph = build_rag_graph()
 
 # -------------------- EXECUTION WRAPPER --------------------
 
-def run_rag_with_graph(user_query: str, chat_history: list, collection_name: str = None):
+def run_rag_with_graph(
+    user_query: str,
+    chat_history: list,
+    collection_name: str = None,
+    llm_provider: Optional[str] = None,
+):
     """
-    Main entry point called by app.py.
+    Main entry point called by the chat pages.
+    Returns (answer, retrieved_docs, timings, refined_queries).
     """
     # Initial state
     state = {
@@ -93,7 +111,8 @@ def run_rag_with_graph(user_query: str, chat_history: list, collection_name: str
         "retrieved_docs": None,
         "chat_history": chat_history,
         "timings": {},
-        "collection_name": collection_name # <--- Initialize in state
+        "collection_name": collection_name,
+        "llm_provider": llm_provider,
     }
 
     result_state = rag_graph.invoke(state)

@@ -1,10 +1,15 @@
-# utils/auth.py
+"""Simple JSON-file based authentication with role-based session handling."""
 import json
-import streamlit as st
 import os
 
+import streamlit as st
+
+from kanun_mitra.config.settings import USERS_FILE
+
+
 class Authentication:
-    def __init__(self, users_file: str = "users.json"):
+    def __init__(self, users_file: str | os.PathLike = USERS_FILE):
+        # Resolved relative to the project root (resources/users.json), not the CWD
         self.users_file = users_file
         self.users = self.load_users()
     
@@ -73,6 +78,8 @@ class Authentication:
         # Clear any other session data (like chat history)
         if 'messages' in st.session_state:
             st.session_state.messages = []
+        # Drop any per-session LLM provider override (admin/developer only)
+        st.session_state.pop('llm_provider', None)
         
         # Redirecting to the main entry point (app.py)
         st.switch_page("app.py")
