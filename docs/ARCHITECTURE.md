@@ -204,9 +204,9 @@ Schema changes go through Alembic (`migrations/`). `python -m kanun_mitra.cli in
 | Pages (`PAGE_ACCESS`) | Legal | Legal, Org | Legal, Org, Ingestion, Rules | all + Dashboard |
 | Query organizations (`queryable_orgs`) | – | its one org | owned orgs | all active orgs |
 | Ingest (`ingest_targets` / `can_ingest`) | – | – | owned orgs only | legal + all active orgs |
-| Manage (`can_manage`) | – | – | – | ✅ |
+| Manage users/orgs, delete documents (`require_manager`) | – | – | – | ✅ (active) |
 
-`init_page(title, page=__file__)` stops unauthorized roles even on direct URL access. The ingestion pipeline re-checks `can_ingest` when given an `actor`. `perform_hybrid_search` refuses to search the organization collection without an `organization_id`, as defense in depth.
+**Roles come from the database, not the session.** `init_page(title, page=__file__)` re-loads the user on every run: a deactivated or deleted account is logged out, and a changed role is applied before the page check, so unauthorized roles are stopped even on direct URL access. `services/guards.py` (`effective_role`, `require_manager`) is used by authz and by every management service, chat sessions and rule books re-check organization access, and the chat re-checks `can_query_org` (uncached) before each question. The ingestion pipeline re-checks `can_ingest` when given an `actor`. `perform_hybrid_search` refuses to search the organization collection without an `organization_id`, as defense in depth.
 
 ## 6. Key flows
 
@@ -246,7 +246,9 @@ Successful results are saved with `services.rulebooks.save_rule_book`, optionall
    - `mark_ready` with page and chunk counts, or `mark_failed` with the error.
 4. Returns an `IngestResult` per file. The module has no Streamlit imports.
 
-`delete_document(document_id)` removes the document's points by a `document_id` filter, then marks the row `deleted` (audited).
+Failure handling: if a file fails after some batches were written, its partial points are deleted before the row is marked `failed`. Each batch sends a heartbeat; a row with no progress for `INGEST_STALE_MINUTES` (a crashed process) is expired to `failed` on the next upload so it never blocks a re-upload. Status changes are atomic and only allowed from `processing`.
+
+`delete_document(document_id)` (active developers only) removes the document's points by a `document_id` filter, marks the row `deleted` (audited), then deletes again: an ingestion still running for that document aborts at its next heartbeat and can't resurrect it.
 
 ### 6.4 LLM provider routing
 `llm.client.generate(prompt, ..., provider=None)` returns an `LLMResponse(text, provider)`.
@@ -257,7 +259,7 @@ Successful results are saved with `services.rulebooks.save_rule_book`, optionall
 | `ollama` | Local Ollama only (`OLLAMA_MODEL`, `num_ctx = OLLAMA_NUM_CTX`). |
 | `auto` | Uses Gemini if it's available. Falls back to Ollama when the key is missing, the client fails, a call still fails after retries, or the response is empty. |
 
-**Circuit breaker:** a 400/401/403 disables Gemini for `GEMINI_COOLDOWN_SECONDS`, and an exhausted 429 for `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS`. During the cooldown, `auto` goes straight to Ollama.
+**Circuit breaker:** a 401/403 disables Gemini for `GEMINI_COOLDOWN_SECONDS`, and an exhausted 429 for `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS`. Request-specific errors such as 400 never trip it. The cooldown is honoured only when Ollama is configured: then `auto` goes straight to Ollama; without a fallback, Gemini keeps being tried.
 
 ## 7. Qdrant data model
 

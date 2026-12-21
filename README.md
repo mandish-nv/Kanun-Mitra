@@ -16,8 +16,8 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 | 💾 **Persistent chats** | Conversations are saved per user, assistant and organization. Recent turns feed follow-up questions; only the latest 20 messages render, with older ones on demand. |
 | ⚙️ **Rule Generator** | Builds a structured rule book for an industry from retrieved laws, industry mandates and custom requirements, then runs an automated compliance audit. Results are saved to your history. |
 | 🛠️ **Developer Dashboard** | Manage organizations and owners, users and roles, employee memberships, ingested documents, and the audit log. |
-| 🔐 **Role-based access** | Enforced on every page, including direct URL access. Passwords are bcrypt-hashed; logins and changes are audited. |
-| 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. After an auth error or exhausted rate limit, Gemini is skipped for a cooldown period. Admins and developers can switch provider from the sidebar. |
+| 🔐 **Role-based access** | Enforced on every page, including direct URL access, and re-checked against the database on every interaction (deactivation or role changes apply immediately). Passwords are bcrypt-hashed; logins and changes are audited. |
+| 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. After an auth error or exhausted rate limit, Gemini is skipped for a cooldown period while Ollama handles requests. Admins and developers can switch provider from the sidebar. |
 | 🎯 **Page filtering** | Queries such as "what does page 10 say" are restricted to chunks that start on that page, using a Qdrant payload filter. |
 
 ## Technology stack
@@ -128,14 +128,14 @@ flowchart TD
     K -- no --> O2["Ollama"]
     K -- yes --> G2["Gemini<br/>retries on 429"]
     G2 -- fails --> O2
-    G2 -- "401/403/400 or exhausted 429" --> CD["Cooldown: Gemini skipped<br/>for GEMINI_COOLDOWN_SECONDS"]
+    G2 -- "401/403 or exhausted 429" --> CD["Cooldown: Gemini skipped<br/>(only if Ollama is configured)"]
 ```
 
 The mode comes from `LLM_PROVIDER` in `.env`. Admins and developers can override it for their session from the sidebar.
 
 ### Roles, permissions and organizations
 
-Access is enforced on every page (direct URLs included) by `kanun_mitra/services/authz.py`.
+Access is enforced on every page (direct URLs included) by `kanun_mitra/services/authz.py`. The session only caches the user: each interaction re-reads the role and active flag from Postgres, and the services check permissions again themselves.
 
 | Role | Legal Assistant | Organization Assistant | Document Ingestion | Rule Generator | Developer Dashboard | LLM selector |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -193,7 +193,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module dependency graph
 
 ### 1. Prerequisites
 - Python **3.10+** (3.11 recommended)
-- PostgreSQL 14+ (16 recommended)
+- PostgreSQL **15+** (16 recommended; the schema uses `NULLS NOT DISTINCT`)
 - A Qdrant instance: Docker, Qdrant Cloud, or embedded local mode (`QDRANT_PATH`)
 - A Gemini API key, a local Ollama install, or both
 
@@ -217,6 +217,8 @@ createdb kanun_mitra
 
 # or Docker
 docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=kanun_mitra postgres:16
+# then in .env: DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost/kanun_mitra
+#               TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost/postgres
 ```
 
 ### 4. Start Qdrant
@@ -256,8 +258,9 @@ cp .env.example .env
 | `CHAT_HISTORY_TURNS` / `CHAT_HISTORY_CHARS` | `3` / `600` | Recent messages (truncated) fed into prompts |
 | `CHAT_RENDER_LIMIT` | `20` | Messages rendered before "Show earlier messages" |
 | `INGEST_BATCH_SIZE` | `64` | Chunks per embedding/upsert batch |
-| `GEMINI_COOLDOWN_SECONDS` | `600` | Skip Gemini after auth/client errors |
-| `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Skip Gemini after exhausted rate-limit retries |
+| `GEMINI_COOLDOWN_SECONDS` | `600` | Skip Gemini after auth errors (401/403), when Ollama is configured |
+| `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Skip Gemini after exhausted rate-limit retries, when Ollama is configured |
+| `INGEST_STALE_MINUTES` | `30` | A document stuck in `processing` this long (e.g. crashed upload) is marked failed so it can be re-uploaded |
 | `DENSE_MODEL_NAME` | `all-MiniLM-L6-v2` | Dense embedding model (must stay 384-d) |
 | `RERANK_MODEL_NAME` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Re-ranker |
 
