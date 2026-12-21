@@ -1,26 +1,20 @@
-import json
+import pytest
 
-from kanun_mitra.auth import Authentication
-from kanun_mitra.config import settings
-
-
-def test_default_users_file_is_project_resource():
-    auth = Authentication()
-    assert auth.users_file == settings.USERS_FILE
-    assert {u["username"] for u in auth.users} >= {"user1", "admin1", "employee1", "developer"}
+from kanun_mitra.auth.passwords import hash_password, validate_password, verify_password
 
 
-def test_authenticate_hides_password(tmp_path):
-    f = tmp_path / "users.json"
-    f.write_text(json.dumps({"users": [{"username": "a", "password": "p", "role": "admin"}]}))
-    auth = Authentication(users_file=f)
-    user = auth.authenticate("a", "p")
-    assert user == {"username": "a", "role": "admin"}
-    assert auth.authenticate("a", "wrong") is None
+def test_hash_and_verify():
+    h = hash_password("correct horse")
+    assert h.startswith("$2") and "correct" not in h
+    assert verify_password("correct horse", h)
+    assert not verify_password("wrong horse", h)
 
 
-def test_missing_users_file_creates_defaults(tmp_path):
-    f = tmp_path / "users.json"
-    auth = Authentication(users_file=f)
-    assert f.exists()
-    assert len(auth.users) == 4
+def test_unknown_user_check_returns_false():
+    assert verify_password("anything", None) is False
+
+
+@pytest.mark.parametrize("bad", ["short", "x" * 73])
+def test_password_policy(bad):
+    with pytest.raises(ValueError):
+        validate_password(bad)
