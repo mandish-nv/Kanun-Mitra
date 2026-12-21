@@ -15,7 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RESOURCES_DIR = PROJECT_ROOT / "resources"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 RULES_DIR = RESOURCES_DIR / "rules"
-USERS_FILE = RESOURCES_DIR / "users.json"
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
