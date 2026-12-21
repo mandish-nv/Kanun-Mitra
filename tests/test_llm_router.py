@@ -19,7 +19,7 @@ def providers(monkeypatch):
         state["calls"].append("ollama")
         return "from-ollama"
 
-    monkeypatch.setattr(client.gemini, "is_available", lambda: state["gemini_available"])
+    monkeypatch.setattr(client.gemini, "is_available", lambda respect_cooldown=True: state["gemini_available"])
     monkeypatch.setattr(client.gemini, "generate", gemini_generate)
     monkeypatch.setattr(client.ollama_provider, "is_configured", lambda: state["ollama_configured"])
     monkeypatch.setattr(client.ollama_provider, "generate", ollama_generate)
@@ -127,3 +127,50 @@ def test_gemini_breaker_ignores_unrelated_errors(monkeypatch):
     with pytest.raises(RuntimeError):
         gemini.generate("x")
     assert gemini.is_available()
+
+
+def test_gemini_breaker_ignores_bad_request(monkeypatch):
+    """A 400 is request-specific (e.g. one oversized prompt) and must not disable Gemini for everyone."""
+    from types import SimpleNamespace
+
+    from google.genai import errors
+
+    from kanun_mitra.llm import gemini
+
+    def bad_request(**kw):
+        raise errors.ClientError(400, {"error": {"message": "INVALID_ARGUMENT"}})
+
+    monkeypatch.setattr(gemini, "get_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content=bad_request)))
+    gemini.reset_breaker()
+    with pytest.raises(errors.ClientError):
+        gemini.generate("x")
+    assert gemini.is_available() and not gemini.in_cooldown()
+
+
+def test_cooldown_ignored_without_ollama_fallback(monkeypatch):
+    """With no Ollama configured, a tripped breaker must not turn every request into an error."""
+    from types import SimpleNamespace
+
+    from google.genai import errors
+
+    from kanun_mitra.llm import gemini, ollama_provider
+
+    outcomes = iter([errors.ClientError(401, {"error": {"message": "key"}}), "recovered"])
+
+    def call(**kw):
+        nxt = next(outcomes)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return SimpleNamespace(text=nxt)
+
+    monkeypatch.setattr(gemini, "get_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content=call)))
+    monkeypatch.setattr(ollama_provider, "is_configured", lambda: False)
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    gemini.reset_breaker()
+    try:
+        with pytest.raises(Exception):
+            client.generate("q1")
+        assert gemini.in_cooldown()
+        assert client.generate("q2").text == "recovered"  # still tried Gemini
+    finally:
+        gemini.reset_breaker()

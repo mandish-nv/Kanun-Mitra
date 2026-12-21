@@ -230,3 +230,92 @@ def test_failed_ingestion_is_recorded(qdrant, seeded, db):
     with db() as s:
         (doc,) = doc_svc.list_documents(s)
     assert doc.status == DocumentStatus.FAILED and doc.error
+
+
+def test_failed_batch_leaves_no_searchable_chunks(qdrant, make_pdf, seeded, db, monkeypatch):
+    """A failure after some batches were upserted must remove them (no orphans; clean retry)."""
+    from kanun_mitra.db.models import DocumentStatus
+    from kanun_mitra.services import documents as doc_svc
+
+    monkeypatch.setattr(pipeline.config, "INGEST_BATCH_SIZE", 1)
+    pdf = str(make_pdf(_pages(3), name="flaky.pdf"))
+    real = FakeDense.embed_documents
+    calls = {"n": 0}
+
+    def flaky(self, texts):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("embedding backend crashed")
+        return real(self, texts)
+
+    monkeypatch.setattr(FakeDense, "embed_documents", flaky)
+    (res,) = pipeline.ingest_documents_to_qdrant([pdf], LEGAL, actor=seeded["developer"])
+    assert calls["n"] == 2, "test needs at least two batches"
+    assert res.status == "failed"
+    assert _all_points(qdrant, settings.COLLECTION_NAME) == []
+    with db() as s:
+        (doc,) = doc_svc.list_documents(s, include_deleted=True)
+    assert doc.status == DocumentStatus.FAILED
+
+    monkeypatch.setattr(FakeDense, "embed_documents", real)
+    (retry,) = pipeline.ingest_documents_to_qdrant([pdf], LEGAL, actor=seeded["developer"])
+    assert retry.status == "ingested"
+    assert len(_all_points(qdrant, settings.COLLECTION_NAME)) == retry.chunks
+
+
+def test_delete_during_ingestion_aborts_and_cleans_up(qdrant, make_pdf, seeded, db, monkeypatch):
+    """Deleting a document mid-ingestion must not resurrect it or leave late batches behind."""
+    from kanun_mitra.db.models import DocumentStatus
+    from kanun_mitra.services import documents as doc_svc
+
+    monkeypatch.setattr(pipeline.config, "INGEST_BATCH_SIZE", 1)
+    pdf = str(make_pdf(_pages(2), name="race.pdf"))
+    dev_id = uuid.UUID(seeded["developer"]["id"])
+    real_upsert = qdrant.upsert
+    state = {"n": 0}
+
+    def upsert_then_delete(*a, **kw):
+        out = real_upsert(*a, **kw)
+        state["n"] += 1
+        if state["n"] == 1:  # someone deletes the document right after the first batch lands
+            with db() as s:
+                (doc,) = doc_svc.list_documents(s)
+            pipeline.delete_document(doc.id, actor_id=dev_id)
+        return out
+
+    monkeypatch.setattr(qdrant, "upsert", upsert_then_delete)
+    (res,) = pipeline.ingest_documents_to_qdrant([pdf], LEGAL, actor=seeded["developer"])
+    assert res.status == "failed"
+    assert _all_points(qdrant, settings.COLLECTION_NAME) == []
+    with db() as s:
+        (doc,) = doc_svc.list_documents(s, include_deleted=True)
+    assert doc.status == DocumentStatus.DELETED
+
+
+def test_only_developers_can_delete_documents(qdrant, make_pdf, seeded, db):
+    from kanun_mitra.services import documents as doc_svc
+    from kanun_mitra.services import organizations as org_svc
+    from kanun_mitra.services.errors import PermissionDenied
+
+    with db() as s:
+        default = org_svc.get_org_by_slug(s, "default-organization")
+    pdf = str(make_pdf(_pages(1), name="mine.pdf"))
+    pipeline.ingest_documents_to_qdrant([pdf], IngestTarget(DocumentTarget.ORGANIZATION, default.id), actor=seeded["admin1"])
+    with db() as s:
+        (doc,) = doc_svc.list_documents(s)
+    with pytest.raises(PermissionDenied):
+        pipeline.delete_document(doc.id, actor_id=uuid.UUID(seeded["admin1"]["id"]))
+    assert _all_points(qdrant, settings.ORGANIZATION_COLLECTION_NAME)
+
+
+def test_ingestion_permission_uses_current_role(qdrant, make_pdf, seeded, db):
+    """A stale session role must not grant ingestion after a demotion/deactivation."""
+    from kanun_mitra.services import users as user_svc
+    from kanun_mitra.services.errors import PermissionDenied
+
+    pdf = str(make_pdf(_pages(1), name="x.pdf"))
+    dev = seeded["developer"]
+    with db() as s:
+        user_svc.set_active(s, uuid.UUID(dev["id"]), False)
+    with pytest.raises(PermissionDenied):
+        pipeline.ingest_documents_to_qdrant([pdf], LEGAL, actor=dev)  # session still says "developer"

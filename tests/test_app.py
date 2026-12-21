@@ -151,3 +151,40 @@ def test_chat_renders_at_most_limit_messages(seeded, db):
     earlier = at.button(key="organization_messages_earlier")
     earlier.click().run()
     assert len(at.chat_message) == 30
+
+
+def test_deactivated_user_is_logged_out_on_next_run(seeded, db):
+    from kanun_mitra.services import users as user_svc
+
+    at = _page_as(seeded["employee1"], "pages/Organization_Assistant.py")
+    assert not at.exception and not _denied(at)
+    with db() as s:
+        user_svc.set_active(s, uuid.UUID(seeded["employee1"]["id"]), False)
+    at.run()
+    assert "user" not in at.session_state
+    assert any("session has ended" in w.value for w in at.warning)
+    assert not at.chat_input
+
+
+def test_demoted_developer_loses_dashboard_immediately(seeded, db):
+    from kanun_mitra.services import users as user_svc
+
+    at = _page_as(seeded["developer"], "pages/Developer_Dashboard.py")
+    assert not at.exception and not _denied(at)
+    with db() as s:
+        user_svc.set_role(s, uuid.UUID(seeded["developer"]["id"]), "user")
+    at.run()
+    assert _denied(at)
+    assert at.session_state["user"]["role"] == "user"
+
+
+def test_new_chat_reuses_an_empty_session(seeded, db):
+    from kanun_mitra.db.models import AssistantKind
+    from kanun_mitra.services import chat as chat_svc
+
+    user_id = uuid.UUID(seeded["user1"]["id"])
+    at = _page_as(seeded["user1"])
+    for _ in range(3):
+        at.button(key="messages_new").click().run()
+    with db() as s:
+        assert len(chat_svc.list_sessions(s, user_id, AssistantKind.LEGAL)) == 1
