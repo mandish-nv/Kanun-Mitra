@@ -1,6 +1,6 @@
 # Kanun Mitra: Architecture
 
-This document describes the code layout, how the modules depend on each other, and the main design decisions. For setup instructions see the [README](../README.md).
+This document covers the code layout, how the modules depend on each other, the persistence model, and the main design decisions. For setup see the [README](../README.md). For the planned FastAPI split see [FASTAPI_MIGRATION_PLAN.md](FASTAPI_MIGRATION_PLAN.md).
 
 ## 1. Folder structure graph
 
@@ -10,16 +10,18 @@ graph TD
     ROOT --> APP["app.py<br/>entrypoint: login"]
     ROOT --> PAGES["pages/"]
     ROOT --> PKG["kanun_mitra/"]
-    ROOT --> RESOURCES["resources/"]
+    ROOT --> MIG["migrations/ + alembic.ini"]
+    ROOT --> RESOURCES["resources/rules/"]
     ROOT --> ASSETS["assets/images/"]
     ROOT --> DOCS["docs/"]
-    ROOT --> TESTS["tests/"]
+    ROOT --> TESTS["tests/ (+ tests/db/)"]
     ROOT --> CFGFILES[".env.example · requirements.txt · pytest.ini"]
 
     PAGES --> P1["Legal_Assistant.py"]
     PAGES --> P2["Organization_Assistant.py"]
     PAGES --> P3["Document_Ingestion.py"]
     PAGES --> P4["Rule_Generator.py"]
+    PAGES --> P5["Developer_Dashboard.py"]
 
     PKG --> CONFIG["config/<br/>settings · prompts · industry_rules"]
     PKG --> CORE["core/<br/>resources"]
@@ -27,16 +29,19 @@ graph TD
     PKG --> RETR["retrieval/<br/>search"]
     PKG --> RAG["rag/<br/>graph · qa · rule_generator"]
     PKG --> ING["ingestion/<br/>pipeline"]
-    PKG --> AUTH["auth/<br/>authentication"]
+    PKG --> DB["db/<br/>base · models · engine"]
+    PKG --> SVC["services/<br/>users · organizations · authz · documents · chat · rulebooks · audit · errors"]
+    PKG --> AUTH["auth/<br/>passwords · authentication"]
     PKG --> UI["ui/<br/>components · chat"]
+    PKG --> CLI["cli.py"]
 
-    RESOURCES --> USERS["users.json"]
-    RESOURCES --> RULES["rules/<br/>organization_mandatory_rules.json<br/>mandatory_rules.json"]
+    DOCS --> D1["ARCHITECTURE.md"]
+    DOCS --> D2["FASTAPI_MIGRATION_PLAN.md"]
 ```
 
 ## 2. Module dependency graph
 
-Arrows point from importer to imported module. There are no cycles. `config.settings`, `config.prompts` and `llm.retry` are leaves, and the UI layer sits on top.
+Arrows point from importer to imported module. There are no cycles. `config.settings`, `config.prompts`, `llm.retry` and `db.base` are leaves. **`services/` and everything below it never import Streamlit**; only `ui/`, `auth/authentication.py`, `core/resources.py` and the pages do.
 
 ```mermaid
 graph BT
@@ -44,6 +49,10 @@ graph BT
     prompts["config.prompts"]
     irules["config.industry_rules"] --> settings
     resources["core.resources"] --> settings
+    dbm["db.models / engine"] --> settings
+    services["services.*"] --> dbm
+    passwords["auth.passwords"]
+    services --> passwords
     retry["llm.retry"]
     gemini["llm.gemini"] --> settings
     gemini --> retry
@@ -63,97 +72,222 @@ graph BT
     graph_["rag.graph"] --> qa
     ingestion["ingestion.pipeline"] --> resources
     ingestion --> settings
-    auth["auth.authentication"] --> settings
-    components["ui.components"] --> auth
+    ingestion --> services
+    authn["auth.authentication"] --> services
+    components["ui.components"] --> authn
+    components --> services
     chat["ui.chat"] --> graph_
     chat --> components
-    app["app.py"] --> auth
+    chat --> services
+    cli["cli"] --> services
+    cli --> ingestion
+    app["app.py"] --> authn
     pages["pages/*"] --> components
     pages --> chat
     pages --> rules
     pages --> ingestion
+    pages --> services
 ```
 
 ## 3. Layers
 
 | Layer | Modules | Responsibility |
 |---|---|---|
-| Presentation | `app.py`, `pages/*`, `kanun_mitra/ui` | Streamlit pages, auth guard, role-based sidebar, chat rendering |
-| Application | `kanun_mitra/rag` | LangGraph QA flow, rule-book generation and audit |
-| Domain services | `kanun_mitra/retrieval`, `kanun_mitra/ingestion`, `kanun_mitra/llm` | Hybrid search, fusion and re-ranking; PDF→Qdrant; LLM provider routing |
-| Infrastructure | `kanun_mitra/core/resources.py` | Cached Qdrant client and ML models |
-| Configuration | `kanun_mitra/config`, `.env`, `resources/` | Env-driven settings, prompts, compliance rules, users |
+| Presentation | `app.py`, `pages/*`, `kanun_mitra/ui` | Streamlit pages, login and role guard, sidebar, persistent chat rendering |
+| Application | `kanun_mitra/rag`, `kanun_mitra/ingestion` | LangGraph QA flow, rule-book generation and audit, PDF ingestion |
+| Domain services | `kanun_mitra/services` | Users, organizations and memberships, **authorization**, document registry, chats, rule books, audit log. Framework-agnostic: `(Session, args) → dataclasses`, raising `ServiceError` subclasses |
+| Retrieval / LLM | `kanun_mitra/retrieval`, `kanun_mitra/llm` | Hybrid search, tenant and page filters, RRF, re-ranking; Gemini/Ollama routing with circuit breaker |
+| Infrastructure | `kanun_mitra/core/resources.py`, `kanun_mitra/db` | Cached Qdrant client and ML models; SQLAlchemy engine and `session_scope()` |
+| Configuration | `kanun_mitra/config`, `.env`, `resources/rules`, `migrations/` | Env-driven settings, prompts, compliance rules, schema migrations |
 
-`from kanun_mitra import config` re-exports everything from `settings`, `prompts` and `industry_rules`, so `config.COLLECTION_NAME`, `config.RAG_SYSTEM_PROMPT` and `config.INDUSTRY_MANDATORY_RULES` all work.
+## 4. Persistence
 
-## 4. Key flows
+### 4.1 What lives where
 
-### 4.1 Chat (Legal / Organization Assistant)
-1. A page calls `ui.chat.render_chat_page(...)` with its collection and session key (`messages` or `organization_messages`).
-2. `rag.graph.run_rag_with_graph(query, history, collection_name, llm_provider)` runs the LangGraph:
-   - **refine_query** → `rag.qa.generate_refined_query` returns the original query plus up to 3 LLM-generated variants.
-   - **retrieve_docs** → `rag.qa.query_qdrant_rag`:
-     1. `extract_page_number` adds a `page_number` payload filter when the question names a page.
-     2. One `perform_hybrid_search` per query, run in parallel (ThreadPoolExecutor). Each search uses dense and sparse prefetch (limit 20) fused server-side with RRF.
-     3. `rrf_fusion` merges the result lists and removes duplicate chunks.
-     4. `rerank_documents` scores with the cross-encoder and keeps the top `TOP_K_RERANK` (10).
-     5. `llm.generate` produces the answer from `RAG_SYSTEM_PROMPT` and the context.
+| Store | Holds |
+|---|---|
+| **Postgres** | users (bcrypt hashes, roles), organizations, memberships, document registry, chat sessions and messages, rule books, audit events |
+| **Qdrant** | chunk text + dense/sparse vectors, with payload `organization_id` (tenant), `document_id`, page and ids |
+| **Git** (`resources/rules`) | static industry compliance rules |
+| **`.env`** | secrets and environment-specific settings |
+
+### 4.2 ER diagram
+
+```mermaid
+erDiagram
+    users ||--o{ organization_members : "has"
+    organizations ||--o{ organization_members : "has"
+    users ||--o{ documents : "uploaded_by"
+    organizations ||--o{ documents : "scopes"
+    users ||--o{ chat_sessions : "owns"
+    organizations ||--o{ chat_sessions : "scopes"
+    chat_sessions ||--o{ chat_messages : "contains"
+    users ||--o{ rule_books : "generated"
+    organizations ||--o{ rule_books : "filed under"
+    users ||--o{ audit_events : "actor"
+
+    users {
+        uuid id PK
+        string username "unique lower()"
+        string password_hash "bcrypt"
+        enum role "user|employee|admin|developer"
+        bool is_active
+        timestamptz last_login_at
+    }
+    organizations {
+        uuid id PK
+        string name UK
+        string slug UK
+        bool is_active
+    }
+    organization_members {
+        uuid organization_id PK
+        uuid user_id PK
+        enum member_role "owner|employee"
+    }
+    documents {
+        uuid id PK
+        string filename
+        string content_sha256
+        enum target "legal|organization"
+        uuid organization_id FK
+        string collection_name
+        enum status "processing|ready|failed|deleted"
+        int page_count
+        int chunk_count
+    }
+    chat_sessions {
+        uuid id PK
+        uuid user_id FK
+        enum assistant "legal|organization"
+        uuid organization_id FK
+        string title
+    }
+    chat_messages {
+        bigint id PK
+        uuid session_id FK
+        string role "user|assistant"
+        text content
+        jsonb sources
+        jsonb meta
+    }
+    rule_books {
+        uuid id PK
+        uuid user_id FK
+        uuid organization_id FK
+        string industry
+        text rules_md
+        text audit_md
+    }
+    audit_events {
+        bigint id PK
+        uuid actor_id FK
+        string action
+        string target_type
+        string target_id
+        jsonb details
+    }
+```
+
+Key constraints:
+- `uq_organization_members_one_org_per_employee`: a partial unique index on `user_id WHERE member_role='employee'`, so an employee has exactly one organization.
+- `uq_documents_active_content`: a unique index on `(content_sha256, target, organization_id) NULLS NOT DISTINCT WHERE status IN ('processing','ready')`, so duplicate uploads are rejected while failed or deleted files can be retried.
+- `ck_documents_org_matches_target`: an organization target requires an organization; a legal target must have none.
+- The service layer enforces role ↔ membership consistency: only admins own, only employees are employees, and changing a role drops memberships that no longer fit.
+
+Schema changes go through Alembic (`migrations/`). `python -m kanun_mitra.cli init-db` runs `alembic upgrade head`.
+
+## 5. Authorization (`services/authz.py`)
+
+| Rule | user | employee | admin | developer |
+|---|---|---|---|---|
+| Pages (`PAGE_ACCESS`) | Legal | Legal, Org | Legal, Org, Ingestion, Rules | all + Dashboard |
+| Query organizations (`queryable_orgs`) | – | its one org | owned orgs | all active orgs |
+| Ingest (`ingest_targets` / `can_ingest`) | – | – | owned orgs only | legal + all active orgs |
+| Manage (`can_manage`) | – | – | – | ✅ |
+
+`init_page(title, page=__file__)` stops unauthorized roles even on direct URL access. The ingestion pipeline re-checks `can_ingest` when given an `actor`. `perform_hybrid_search` refuses to search the organization collection without an `organization_id`, as defense in depth.
+
+## 6. Key flows
+
+### 6.1 Chat (Legal / Organization Assistant)
+1. The page resolves the organization: employees get their one org; admins choose among owned orgs; developers choose any. Then it calls `ui.chat.render_chat_page(...)`.
+2. `render_chat_page` opens the user's latest chat session for (assistant, org) from Postgres and caches only the last `CHAT_RENDER_LIMIT` messages in `st.session_state`. "Show earlier messages" loads the rest on demand, and "New chat" starts a new session.
+3. On a question, `rag.graph.run_rag_with_graph(query, history, collection_name, llm_provider, organization_id)` runs:
+   - **refine_query** → `qa.generate_refined_query`. The original query plus up to 3 variants; the last `CHAT_HISTORY_TURNS` messages are included so follow-up questions resolve.
+   - **retrieve_docs** → `qa.query_qdrant_rag`:
+     1. Page filter from the question text.
+     2. Tenant filter `organization_id`.
+     3. Parallel `perform_hybrid_search` per query (dense + sparse prefetch, server-side RRF).
+     4. `rrf_fusion` across queries.
+     5. Cross-encoder `rerank_documents` (top 10).
+     6. `llm.generate` with `CONVERSATION HISTORY` + `CONTEXT`.
    - **final_answer** records `total_ms`.
-3. The page shows the answer, the refined queries, the timings (including `llm_provider`) and the source chunks.
+4. Both messages are saved, the assistant one with its sources and meta (timings, refined queries, provider).
 
-### 4.2 Rule Generator
-`rag.rule_generator.generate_compliant_rules(industry, custom, llm_provider)`:
-1. Builds a search query from the industry's acts, the user's needs and the mandates (`resources/rules/organization_mandatory_rules.json`).
-2. Runs a hybrid search on the legal collection and re-ranks to the top 15.
-3. LLM call 1 drafts the rule book (`RULE_GENERATION_PROMPT`).
-4. LLM call 2 runs the compliance audit (`COMPLIANCE_CHECK_PROMPT`).
+### 6.2 Rule Generator
+`rag.rule_generator.generate_compliant_rules(industry, custom, llm_provider, meta)`:
+1. Search query built from acts, user needs and mandates.
+2. Hybrid search on the legal collection, re-ranked to the top 15.
+3. Rule-book draft.
+4. Compliance audit.
 
-### 4.3 Ingestion
-`ingestion.pipeline.ingest_documents_to_qdrant(files, user_role)`:
-- `admin` uploads go to `ORGANIZATION_COLLECTION_NAME`; every other role goes to `COLLECTION_NAME`.
-- If the collection doesn't exist, it is created with named vectors `dense_vector` (384, cosine) and `sparse_vector`, plus integer payload indexes.
-- The next `file_chunk_id` / `global_chunk_id` come from the point with the highest `file_chunk_id` (ordered scroll).
-- Each PDF is converted to Markdown page by page. The pipeline records where each page starts, so every chunk is mapped back to the 1-based page it **starts** on. Chunks are located with a multi-line, whitespace-tolerant match, so repeated boilerplate doesn't confuse the mapping. A chunk that crosses a page boundary is stored under its starting page only.
+Successful results are saved with `services.rulebooks.save_rule_book`, optionally filed under an organization. "My rule books" reopens them.
 
-### 4.4 LLM provider routing
+### 6.3 Ingestion
+`ingestion.pipeline.ingest_documents_to_qdrant(files, IngestTarget, actor=..., on_progress=...)`:
+1. `authz.can_ingest`.
+2. `ensure_collection` + `ensure_payload_indexes` (idempotent).
+3. Per file:
+   - SHA-256 → `documents.register_document` (status `processing`; a duplicate is skipped).
+   - `chunk_pdf`, which maps each chunk to the page it starts on.
+   - Batched `embed_documents` and sparse `embed(batch_size)`.
+   - Batched upserts with `document_id` (+ `organization_id`).
+   - `mark_ready` with page and chunk counts, or `mark_failed` with the error.
+4. Returns an `IngestResult` per file. The module has no Streamlit imports.
+
+`delete_document(document_id)` removes the document's points by a `document_id` filter, then marks the row `deleted` (audited).
+
+### 6.4 LLM provider routing
 `llm.client.generate(prompt, ..., provider=None)` returns an `LLMResponse(text, provider)`.
 
 | Mode | Behaviour |
 |---|---|
 | `gemini` | Gemini only. Retries 429/RESOURCE_EXHAUSTED with exponential backoff. |
 | `ollama` | Local Ollama only (`OLLAMA_MODEL`, `num_ctx = OLLAMA_NUM_CTX`). |
-| `auto` | Uses Gemini if the key is set and the client initialises. Falls back to Ollama if the key is missing or a call still fails after retries. If neither provider is available, raises `LLMUnavailableError`. |
+| `auto` | Uses Gemini if it's available. Falls back to Ollama when the key is missing, the client fails, a call still fails after retries, or the response is empty. |
 
-Precedence: the per-call `provider` argument (from the admin/developer sidebar selector) wins, then `LLM_PROVIDER` from `.env`.
+**Circuit breaker:** a 400/401/403 disables Gemini for `GEMINI_COOLDOWN_SECONDS`, and an exhausted 429 for `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS`. During the cooldown, `auto` goes straight to Ollama.
 
-## 5. Qdrant data model
+## 7. Qdrant data model
 
-| Collection | Written by | Read by |
-|---|---|---|
-| `COLLECTION_NAME` (legal) | ingestion by non-admin roles | Legal Assistant, Rule Generator |
-| `ORGANIZATION_COLLECTION_NAME` | ingestion by `admin` | Organization Assistant |
+| Collection | Written by | Read by | Tenant filter |
+|---|---|---|---|
+| `COLLECTION_NAME` (legal) | developer ingestion | Legal Assistant, Rule Generator | – |
+| `ORGANIZATION_COLLECTION_NAME` | admin (owned orgs) / developer ingestion | Organization Assistant | **required** `organization_id` |
 
-Point payload:
+| Payload field | Type | Index | Notes |
+|---|---|---|---|
+| `chunk` | str | – | Chunk text |
+| `page_number` | int | integer | 1-based page the chunk starts on; 0 if unknown |
+| `source_file` | str | – | Original filename |
+| `legal_act_name` | str | – | First `#` header above the chunk |
+| `document_id` | str (uuid) | keyword | Links to `documents.id`; used for deletion |
+| `organization_id` | str (uuid) | keyword, `is_tenant=True` | Organization collection only |
+| `global_chunk_id` / `file_chunk_id` | int | integer | Per-document index / continuous sequence |
 
-| Field | Type | Notes |
-|---|---|---|
-| `chunk` | str | Chunk text (used for display, re-ranking and context) |
-| `page_number` | int (indexed) | 1-based source page; 0 if it couldn't be located |
-| `source_file` | str | Original uploaded filename |
-| `legal_act_name` | str | First `#` header above the chunk, else `General Document` |
-| `global_chunk_id` | int (indexed) | Per-document index |
-| `file_chunk_id` | int (indexed) | Continuous chunk sequence across the collection |
+Chunks ingested before multi-tenancy are tagged with `python -m kanun_mitra.cli migrate-qdrant-org --org <slug>`.
 
-## 6. Known limitations / backlog
-- Pages check only that someone is logged in, not their role: `ROLE_PAGES` hides sidebar links, but a direct URL still opens the page.
-- Demo users have plain-text passwords, and default users are created if `resources/users.json` is missing.
-- `chat_history` is passed into the pipeline but not used in prompts.
-- `developer` uploads go to the legal collection (only `admin` goes to the organization collection).
-- Ingestion upserts one point per chunk; batching would be much faster.
-- Logout clears `messages` but not `organization_messages` / `generated_rules`.
+## 8. Known limitations / backlog
+- A chunk that crosses a page boundary is stored under its starting page only, so "page N" questions can miss it. Adding `page_end` and a range filter would fix this.
+- Embedded Qdrant (`QDRANT_PATH`) locks its folder to one process and ignores payload indexes; use it for development only.
+- `core/resources.py` still uses Streamlit caching. Removing that is phase 1 of the FastAPI plan.
+- No login rate limiting yet (failures are audited). Planned with the API (Redis).
 
-## 7. Conventions
-- `app.py` and `pages/` stay at the repo root because Streamlit discovers pages relative to the entrypoint. Business logic lives in `kanun_mitra/`.
+## 9. Conventions
+- `app.py` and `pages/` stay at the repo root, because Streamlit discovers pages relative to the entrypoint. Business logic lives in `kanun_mitra/`.
+- Every page calls `init_page("Title", page=__file__)`. New pages must be added to `services.authz.PAGE_ACCESS`.
+- Write business rules as services taking a `Session`, with no Streamlit, so the future API reuses them. Open transactions with `with session_scope() as s:`.
+- Schema changes require an Alembic migration (`alembic revision --autogenerate -m "..."`), reviewed before commit.
 - Paths are resolved from `config.settings.PROJECT_ROOT`, never from the current working directory.
-- Heavy resources load lazily and are cached (`st.cache_resource` for the Qdrant client, module-level singletons for the models).
 - Configuration comes from environment variables, with defaults in `config/settings.py`. Secrets live only in `.env`, which is gitignored.
