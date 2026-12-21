@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from kanun_mitra.db.models import AssistantKind, ChatMessage, ChatSession
-from kanun_mitra.services.errors import NotFound
+from kanun_mitra.services.errors import NotFound, PermissionDenied, ValidationError
 
 
 @dataclass(frozen=True)
@@ -33,9 +33,25 @@ def _owned(session: Session, session_id: uuid.UUID, user_id: uuid.UUID) -> ChatS
     return chat
 
 
+def _check_scope(session: Session, user_id: uuid.UUID, assistant: AssistantKind,
+                 organization_id: Optional[uuid.UUID]) -> None:
+    """Organization chats need an organization the user may currently query (checked live)."""
+    from kanun_mitra.services import authz  # local import: authz -> organizations -> ... (no cycle at runtime)
+
+    assistant = AssistantKind(assistant)
+    if assistant == AssistantKind.ORGANIZATION:
+        if organization_id is None:
+            raise ValidationError("An organization chat needs an organization.")
+        if not authz.can_query_org(session, user_id, "", organization_id):
+            raise PermissionDenied("You don't have access to this organization.")
+    elif organization_id is not None:
+        raise ValidationError("Legal chats are not scoped to an organization.")
+
+
 def create_session(
     session: Session, user_id: uuid.UUID, assistant: AssistantKind, organization_id: Optional[uuid.UUID] = None
 ) -> ChatSessionInfo:
+    _check_scope(session, user_id, assistant, organization_id)
     chat = ChatSession(user_id=user_id, assistant=assistant, organization_id=organization_id, title="New chat")
     session.add(chat)
     session.flush()
@@ -45,6 +61,7 @@ def create_session(
 def get_or_create_latest_session(
     session: Session, user_id: uuid.UUID, assistant: AssistantKind, organization_id: Optional[uuid.UUID] = None
 ) -> ChatSessionInfo:
+    _check_scope(session, user_id, assistant, organization_id)
     chat = session.scalar(
         select(ChatSession)
         .where(ChatSession.user_id == user_id, ChatSession.assistant == assistant, _org_cond(organization_id))

@@ -5,7 +5,8 @@ Provider modes (`LLM_PROVIDER` in .env, or a per-call `provider` override):
   * "gemini": Gemini only.
   * "ollama": local Ollama only.
   * "auto":   Gemini when available. Falls back to Ollama if the Gemini key is missing,
-              the client fails to start, or a call still fails after retries.
+              the client fails to start, a call still fails after retries, or Gemini is in a
+              circuit-breaker cooldown (only when Ollama is configured).
 """
 import logging
 from dataclasses import dataclass
@@ -56,7 +57,8 @@ def generate(
         return LLMResponse(ollama_provider.generate(prompt, **kwargs), "ollama")
 
     # ---- auto ----
-    if gemini.is_available():
+    # Honour the Gemini cooldown only if Ollama can take over; otherwise keep trying Gemini.
+    if gemini.is_available(respect_cooldown=ollama_provider.is_configured()):
         try:
             return LLMResponse(gemini.generate(prompt, **kwargs), "gemini")
         except Exception as e:

@@ -1,4 +1,5 @@
 """Shared page scaffolding: page config, auth guard, role-based sidebar navigation."""
+import logging
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -9,7 +10,10 @@ from kanun_mitra.auth import Authentication
 from kanun_mitra.config import settings
 from kanun_mitra.db import session_scope
 
+from kanun_mitra.services import audit as audit_svc
 from kanun_mitra.services import authz
+from kanun_mitra.services import users as user_svc
+from kanun_mitra.services.errors import NotFound
 
 # Derived from the single source of truth (services.authz.PAGE_ACCESS); kept for compatibility
 ROLE_PAGES = {role: authz.allowed_pages(role) for role in sorted(authz.ALL_ROLES)}
@@ -51,7 +55,7 @@ def init_page(title, page: Optional[str] = None):
         st.warning("Please login to access this page.")
         st.stop()
 
-    user = auth.get_current_user()
+    user = _refresh_session_user(auth.get_current_user())
     role = user["role"].lower()
 
     allowed_pages = authz.allowed_pages(role)
@@ -77,10 +81,53 @@ def init_page(title, page: Optional[str] = None):
 
     page_key = _page_key(page)
     if page_key and not authz.can_access_page(role, page_key):
+        _audit_safely("auth.page_denied", user, {"page": page_key, "role": role})
         st.error("⛔ You don't have permission to access this page.")
         st.stop()
 
     return user
+
+
+def _refresh_session_user(user: dict) -> dict:
+    """Re-validate the session against the database on every run.
+
+    Deactivated or deleted accounts are logged out immediately; role changes apply on the next
+    interaction (the session's role is only a cache of the database).
+    """
+    try:
+        user_id = uuid.UUID(str(user.get("id")))
+        with session_scope() as session:
+            current = user_svc.get_user(session, user_id)
+    except NotFound:
+        current = None
+    except (ValueError, TypeError):  # malformed / legacy session without an id
+        current = None
+    except Exception as e:  # database unreachable: fail closed
+        logging.error(f"Could not verify session user: {e}")
+        st.error("Can't verify your session right now (database unavailable). Please try again shortly.")
+        st.stop()
+
+    if current is None or not current.is_active:
+        st.session_state.clear()
+        st.warning("Your session has ended. Please log in again.")
+        st.page_link("app.py", label="Go to login")
+        st.stop()
+
+    fresh = current.to_session()
+    if fresh != user:
+        st.session_state["user"] = fresh
+        if fresh["role"] != user.get("role"):
+            st.session_state.pop("llm_provider", None)
+            clear_org_caches()
+    return fresh
+
+
+def _audit_safely(action: str, user: dict, details: dict) -> None:
+    try:
+        with session_scope() as session:
+            audit_svc.log_event(session, action, actor_id=uuid.UUID(user["id"]), details=details)
+    except Exception as e:
+        logging.warning(f"Could not write audit event {action}: {e}")
 
 
 def current_user_id(user: dict) -> uuid.UUID:

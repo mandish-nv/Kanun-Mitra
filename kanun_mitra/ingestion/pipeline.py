@@ -224,8 +224,9 @@ class IngestResult:
 
 
 def _upsert_chunks(client, collection, dense_model, sparse_model, chunks: List[Chunk], *, base_payload: dict,
-                   global_chunk_id: int, first_file_chunk_id: int, batch_size: int) -> int:
-    """Embed + upsert in batches. Returns the next file_chunk_id."""
+                   global_chunk_id: int, first_file_chunk_id: int, batch_size: int,
+                   on_batch: Optional[Callable[[], None]] = None) -> int:
+    """Embed + upsert in batches. Returns the next file_chunk_id. `on_batch` runs after each upsert."""
     offset = first_file_chunk_id
     for start in range(0, len(chunks), batch_size):
         batch = chunks[start:start + batch_size]
@@ -251,6 +252,8 @@ def _upsert_chunks(client, collection, dense_model, sparse_model, chunks: List[C
             ))
             offset += 1
         client.upsert(collection_name=collection, points=points, wait=True)
+        if on_batch:
+            on_batch()
     return offset
 
 
@@ -302,6 +305,7 @@ def ingest_documents_to_qdrant(
         if on_progress:
             on_progress(i / total, f"Processing {filename} ({i + 1}/{total})")
         document_id: Optional[uuid.UUID] = None
+        vectors_written = False
         try:
             data = _read_bytes(pdf_file)
             if use_registry:
@@ -323,22 +327,39 @@ def ingest_documents_to_qdrant(
             if target.organization_id:
                 base_payload["organization_id"] = str(target.organization_id)
 
+            def _heartbeat(doc_id=document_id):
+                # Keeps the row from being expired as stale; aborts if it was deleted meanwhile.
+                if use_registry:
+                    with session_scope() as session:
+                        if not doc_svc.heartbeat(session, doc_id):
+                            raise IngestAborted("Document was deleted or expired during ingestion.")
+
+            vectors_written = True
             offset = _upsert_chunks(
                 client, collection, dense_model, sparse_model, chunks,
                 base_payload=base_payload, global_chunk_id=product_offset,
                 first_file_chunk_id=offset, batch_size=max(1, config.INGEST_BATCH_SIZE),
+                on_batch=_heartbeat,
             )
             product_offset += 1
 
             if use_registry:
                 with session_scope() as session:
-                    doc_svc.mark_ready(session, document_id, page_count=page_count, chunk_count=len(chunks))
+                    ready = doc_svc.mark_ready(session, document_id, page_count=page_count, chunk_count=len(chunks))
+                if not ready:
+                    raise IngestAborted("Document was deleted or expired during ingestion.")
             results.append(IngestResult(filename, "ingested", str(document_id), page_count, len(chunks)))
 
         except Conflict as e:
             results.append(IngestResult(filename, "duplicate", error=str(e)))
         except Exception as e:
             logging.exception(f"Ingestion failed for {filename}")
+            if vectors_written and document_id is not None:
+                # Never leave partial (searchable) chunks behind.
+                try:
+                    delete_document_vectors(client, collection, str(document_id))
+                except Exception:
+                    logging.exception("Could not remove partial vectors")
             if use_registry and document_id is not None:
                 try:
                     with session_scope() as session:
@@ -350,6 +371,10 @@ def ingest_documents_to_qdrant(
     if on_progress:
         on_progress(1.0, f"Done: {collection}")
     return results
+
+
+class IngestAborted(RuntimeError):
+    """The document row left 'processing' (deleted/expired) while its vectors were being written."""
 
 
 def delete_document_vectors(client, collection_name: str, document_id: str) -> None:
@@ -368,15 +393,23 @@ def delete_document(document_id: uuid.UUID, *, actor_id: Optional[uuid.UUID] = N
     from kanun_mitra.db import session_scope
     from kanun_mitra.services import documents as doc_svc
 
+    from kanun_mitra.services.guards import require_manager
+
     with session_scope() as session:
+        require_manager(session, actor_id)
         doc = doc_svc.get_document(session, document_id)
     client = resources.get_qdrant_client()
     if client is None:
         raise RuntimeError("Qdrant is not available.")
-    if client.collection_exists(collection_name=doc.collection_name):
+    exists = client.collection_exists(collection_name=doc.collection_name)
+    if exists:
         delete_document_vectors(client, doc.collection_name, str(document_id))
     with session_scope() as session:
         doc_svc.mark_deleted(session, document_id, actor_id=actor_id)
+    if exists:
+        # An in-flight ingestion may have upserted a batch between the two steps; once the row is
+        # 'deleted' it aborts at its next heartbeat, so this second (idempotent) pass is final.
+        delete_document_vectors(client, doc.collection_name, str(document_id))
 
 
 # ---------------------------------------------------------------------------

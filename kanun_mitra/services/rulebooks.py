@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from kanun_mitra.db.models import Organization, RuleBook
 from kanun_mitra.services.audit import log_event
-from kanun_mitra.services.errors import NotFound
+from kanun_mitra.services.errors import NotFound, PermissionDenied
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,11 @@ def save_rule_book(
     organization_id: Optional[uuid.UUID] = None,
     llm_provider: Optional[str] = None,
 ) -> uuid.UUID:
+    if organization_id is not None:
+        from kanun_mitra.services import authz
+
+        if not authz.can_query_org(session, user_id, "", organization_id):
+            raise PermissionDenied("You can't file rule books under this organization.")
     book = RuleBook(user_id=user_id, organization_id=organization_id, industry=industry, requirements=requirements,
                     rules_md=rules_md, audit_md=audit_md, sources=sources, llm_provider=llm_provider)
     session.add(book)

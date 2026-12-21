@@ -13,7 +13,9 @@ from kanun_mitra.config import settings
 from kanun_mitra.db import session_scope
 from kanun_mitra.db.models import AssistantKind
 from kanun_mitra.rag.graph import run_rag_with_graph
+from kanun_mitra.services import authz
 from kanun_mitra.services import chat as chat_svc
+from kanun_mitra.services.errors import PermissionDenied
 from kanun_mitra.ui.components import get_llm_provider_override
 
 _HIDE_FIRST_NAV_ITEM_CSS = """
@@ -23,6 +25,8 @@ _HIDE_FIRST_NAV_ITEM_CSS = """
         }
     </style>
 """
+
+EARLIER_MESSAGES_LIMIT = 200  # "Show earlier" loads at most this many messages
 
 _SOURCE_FIELDS = ("chunk", "page_number", "source_file", "legal_act_name", "score")
 
@@ -48,6 +52,9 @@ def _get_state(session_key: str, user_id: uuid.UUID, assistant: AssistantKind, o
     if not isinstance(state, dict) or state.get("org_id") != org_id:
         try:
             state = _load_state(user_id, assistant, org_id)
+        except PermissionDenied:
+            st.error("⛔ You no longer have access to this organization.")
+            st.stop()
         except Exception as e:
             logging.error(f"Could not load chat history: {e}")
             st.warning("Chat history is unavailable right now; this conversation won't be saved.")
@@ -88,7 +95,8 @@ def render_chat_page(
     user_id = uuid.UUID(user["id"])
     state = _get_state(session_key, user_id, assistant, organization_id)
 
-    if st.button("🆕 New chat", key=f"{session_key}_new"):
+    # Reuse the current chat if it's still empty instead of piling up empty sessions.
+    if st.button("🆕 New chat", key=f"{session_key}_new") and (state["messages"] or not state.get("chat_id")):
         try:
             st.session_state[session_key] = state = _load_state(user_id, assistant, organization_id, new=True)
         except Exception as e:
@@ -99,8 +107,12 @@ def render_chat_page(
     if state.get("has_earlier") and state.get("chat_id"):
         if st.button("⬆️ Show earlier messages", key=f"{session_key}_earlier"):
             with session_scope() as session:
-                state["messages"] = chat_svc.get_messages(session, uuid.UUID(state["chat_id"]), user_id)
+                chat_id = uuid.UUID(state["chat_id"])
+                total = chat_svc.count_messages(session, chat_id)
+                state["messages"] = chat_svc.get_messages(session, chat_id, user_id, last=EARLIER_MESSAGES_LIMIT)
             state["has_earlier"] = False
+            if total > len(state["messages"]):
+                st.caption(f"Showing the latest {len(state['messages'])} of {total} messages.")
 
     messages = state["messages"]
 
@@ -110,6 +122,14 @@ def render_chat_page(
             st.markdown(msg["content"])
 
     if user_query := st.chat_input(input_placeholder):
+        # Live permission check: the org list in the UI may be cached for a few seconds.
+        if organization_id:
+            with session_scope() as session:
+                allowed = authz.can_query_org(session, user_id, user.get("role", ""), uuid.UUID(organization_id))
+            if not allowed:
+                st.session_state.pop(session_key, None)
+                st.error("⛔ You no longer have access to this organization.")
+                st.stop()
         history = [{"role": m["role"], "content": m["content"]} for m in messages]
         messages.append({"role": "user", "content": user_query})
         _persist(state, user_id, "user", user_query)

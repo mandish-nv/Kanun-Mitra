@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from kanun_mitra.db.models import MemberRole, Organization, OrganizationMember, User, UserRole
 from kanun_mitra.services.audit import log_event
+from kanun_mitra.services.guards import require_manager
 from kanun_mitra.services.errors import Conflict, NotFound, ValidationError
 
 
@@ -52,6 +53,7 @@ def _get_user(session: Session, user_id: uuid.UUID) -> User:
 
 # ---------------- Organizations ----------------
 def create_org(session: Session, name: str, *, slug: Optional[str] = None, actor_id: Optional[uuid.UUID] = None) -> OrgInfo:
+    require_manager(session, actor_id)
     name = name.strip()
     if not 2 <= len(name) <= 200:
         raise ValidationError("Organization name must be 2-200 characters.")
@@ -67,6 +69,7 @@ def create_org(session: Session, name: str, *, slug: Optional[str] = None, actor
 
 
 def rename_org(session: Session, org_id: uuid.UUID, name: str, *, actor_id: Optional[uuid.UUID] = None) -> OrgInfo:
+    require_manager(session, actor_id)
     name = name.strip()
     if not 2 <= len(name) <= 200:
         raise ValidationError("Organization name must be 2-200 characters.")
@@ -82,6 +85,7 @@ def rename_org(session: Session, org_id: uuid.UUID, name: str, *, actor_id: Opti
 
 
 def set_org_active(session: Session, org_id: uuid.UUID, active: bool, *, actor_id: Optional[uuid.UUID] = None) -> OrgInfo:
+    require_manager(session, actor_id)
     org = _get(session, org_id)
     org.is_active = active
     log_event(session, "org.activate" if active else "org.deactivate", actor_id=actor_id,
@@ -119,6 +123,7 @@ def list_members(session: Session, org_id: uuid.UUID) -> list[MemberInfo]:
 
 
 def add_owner(session: Session, org_id: uuid.UUID, user_id: uuid.UUID, *, actor_id: Optional[uuid.UUID] = None) -> None:
+    require_manager(session, actor_id)
     _get(session, org_id)
     user = _get_user(session, user_id)
     if user.role != UserRole.ADMIN:
@@ -130,11 +135,14 @@ def add_owner(session: Session, org_id: uuid.UUID, user_id: uuid.UUID, *, actor_
 
 
 def remove_owner(session: Session, org_id: uuid.UUID, user_id: uuid.UUID, *, actor_id: Optional[uuid.UUID] = None) -> None:
-    session.execute(delete(OrganizationMember).where(
+    require_manager(session, actor_id)
+    result = session.execute(delete(OrganizationMember).where(
         OrganizationMember.organization_id == org_id,
         OrganizationMember.user_id == user_id,
         OrganizationMember.member_role == MemberRole.OWNER,
     ))
+    if not result.rowcount:
+        return
     log_event(session, "org.owner_remove", actor_id=actor_id, target_type="organization", target_id=org_id,
               details={"user_id": str(user_id)})
 
@@ -143,6 +151,7 @@ def set_employee_org(
     session: Session, user_id: uuid.UUID, org_id: Optional[uuid.UUID], *, actor_id: Optional[uuid.UUID] = None
 ) -> None:
     """Assign an employee to exactly one organization (None removes the assignment)."""
+    require_manager(session, actor_id)
     user = _get_user(session, user_id)
     if user.role != UserRole.EMPLOYEE:
         raise ValidationError("Only employee users can be assigned as organization employees.")

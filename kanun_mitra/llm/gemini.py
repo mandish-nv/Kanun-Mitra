@@ -1,10 +1,13 @@
 """
 Google Gemini provider (google-genai SDK) with a simple circuit breaker.
 
-After an auth/client error (400/401/403) Gemini is skipped for GEMINI_COOLDOWN_SECONDS;
-after rate limits survive all retries, for GEMINI_RATE_LIMIT_COOLDOWN_SECONDS. While cooling
-down `is_available()` is False, so "auto" mode goes straight to Ollama instead of paying
-for a doomed Gemini call on every request.
+After an auth error (401/403) Gemini is skipped for GEMINI_COOLDOWN_SECONDS; after rate
+limits survive all retries, for GEMINI_RATE_LIMIT_COOLDOWN_SECONDS. Request-specific errors
+(e.g. 400 INVALID_ARGUMENT for one oversized prompt) never trip the breaker.
+
+The cooldown only matters when there is somewhere else to go: the router asks
+`is_available(respect_cooldown=<Ollama configured?>)`, so without an Ollama fallback Gemini
+keeps being tried rather than failing every user's request for the whole cooldown.
 """
 import logging
 import time
@@ -37,8 +40,14 @@ def get_client():
     return _client
 
 
-def is_available() -> bool:
-    return get_client() is not None and time.monotonic() >= _cooldown_until
+def is_available(respect_cooldown: bool = True) -> bool:
+    if get_client() is None:
+        return False
+    return not respect_cooldown or time.monotonic() >= _cooldown_until
+
+
+def in_cooldown() -> bool:
+    return time.monotonic() < _cooldown_until
 
 
 def _status_code(exc: Exception) -> Optional[int]:
@@ -56,7 +65,7 @@ def _trip_breaker(exc: Exception) -> None:
     """Start a cooldown for errors that won't fix themselves on the next call."""
     global _cooldown_until
     code = _status_code(exc)
-    if code in (400, 401, 403):
+    if code in (401, 403):
         seconds = settings.GEMINI_COOLDOWN_SECONDS
     elif code == 429 or "RESOURCE_EXHAUSTED" in str(exc):
         seconds = settings.GEMINI_RATE_LIMIT_COOLDOWN_SECONDS

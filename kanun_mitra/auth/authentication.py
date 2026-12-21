@@ -7,6 +7,7 @@ import streamlit as st
 
 from kanun_mitra.db import session_scope
 from kanun_mitra.services import users as user_svc
+from kanun_mitra.services.audit import log_event
 
 
 class Authentication:
@@ -38,6 +39,13 @@ class Authentication:
 
     def logout(self):
         """Logout user and clear ALL per-session data (chats, rule books, provider override, ...)."""
+        user_id = self.current_user_id()
+        if user_id is not None:
+            try:
+                with session_scope() as session:
+                    log_event(session, "auth.logout", actor_id=user_id, target_type="user", target_id=user_id)
+            except Exception as e:
+                logging.warning(f"Could not audit logout: {e}")
         st.session_state.clear()
         # Redirecting to the main entry point (app.py)
         st.switch_page("app.py")

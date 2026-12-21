@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from kanun_mitra.auth.passwords import hash_password, validate_password, verify_password
 from kanun_mitra.db.models import MemberRole, OrganizationMember, User, UserRole
 from kanun_mitra.services.audit import log_event
+from kanun_mitra.services.guards import require_manager
 from kanun_mitra.services.errors import Conflict, NotFound, PermissionDenied, ValidationError
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
@@ -53,6 +54,7 @@ def create_user(
     *,
     actor_id: Optional[uuid.UUID] = None,
 ) -> UserInfo:
+    require_manager(session, actor_id)
     username = username.strip()
     if not USERNAME_RE.match(username):
         raise ValidationError("Username must be 3-64 characters: letters, digits, '_', '.', '-'.")
@@ -100,24 +102,28 @@ def list_users(session: Session, *, role: Optional[UserRole] = None, include_ina
 
 def set_role(session: Session, user_id: uuid.UUID, role: UserRole | str, *, actor_id: Optional[uuid.UUID] = None) -> UserInfo:
     """Change a user's role, removing memberships the new role can't hold."""
+    require_manager(session, actor_id)
     role = UserRole(role)
     if actor_id is not None and actor_id == user_id:
         raise PermissionDenied("You can't change your own role.")
     user = _get(session, user_id)
     old = user.role
     user.role = role
-    if role != UserRole.ADMIN:
-        session.execute(delete(OrganizationMember).where(
-            OrganizationMember.user_id == user_id, OrganizationMember.member_role == MemberRole.OWNER))
-    if role != UserRole.EMPLOYEE:
-        session.execute(delete(OrganizationMember).where(
-            OrganizationMember.user_id == user_id, OrganizationMember.member_role == MemberRole.EMPLOYEE))
+    dropped_roles = [r for r, keep in ((MemberRole.OWNER, role == UserRole.ADMIN),
+                                       (MemberRole.EMPLOYEE, role == UserRole.EMPLOYEE)) if not keep]
+    removed = session.execute(
+        delete(OrganizationMember)
+        .where(OrganizationMember.user_id == user_id, OrganizationMember.member_role.in_(dropped_roles))
+        .returning(OrganizationMember.organization_id, OrganizationMember.member_role)
+    ).all()
     log_event(session, "user.role_change", actor_id=actor_id, target_type="user", target_id=user_id,
-              details={"from": old.value, "to": role.value})
+              details={"from": old.value, "to": role.value,
+                       "removed_memberships": [{"organization_id": str(o), "member_role": r.value} for o, r in removed]})
     return _info(user)
 
 
 def reset_password(session: Session, user_id: uuid.UUID, new_password: str, *, actor_id: Optional[uuid.UUID] = None) -> None:
+    require_manager(session, actor_id)
     try:
         validate_password(new_password)
     except ValueError as e:
@@ -128,6 +134,7 @@ def reset_password(session: Session, user_id: uuid.UUID, new_password: str, *, a
 
 
 def set_active(session: Session, user_id: uuid.UUID, active: bool, *, actor_id: Optional[uuid.UUID] = None) -> UserInfo:
+    require_manager(session, actor_id)
     if actor_id is not None and actor_id == user_id and not active:
         raise PermissionDenied("You can't deactivate your own account.")
     user = _get(session, user_id)
