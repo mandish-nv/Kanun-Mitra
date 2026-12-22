@@ -39,7 +39,7 @@ from sqlalchemy.engine import make_url
 
 from kanun_mitra.config import settings
 
-_TABLES = "audit_events, chat_messages, chat_sessions, documents, organization_members, rule_books, organizations, users"
+_TABLES = "refresh_tokens, audit_events, chat_messages, chat_sessions, documents, organization_members, rule_books, organizations, users"
 
 
 @pytest.fixture(scope="session")

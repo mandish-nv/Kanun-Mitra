@@ -130,6 +130,9 @@ def reset_password(session: Session, user_id: uuid.UUID, new_password: str, *, a
         raise ValidationError(str(e)) from e
     user = _get(session, user_id)
     user.password_hash = hash_password(new_password)
+    from kanun_mitra.services import tokens  # sign out existing API sessions
+
+    tokens.revoke_all(session, user_id)
     log_event(session, "user.password_reset", actor_id=actor_id, target_type="user", target_id=user_id)
 
 
@@ -139,6 +142,10 @@ def set_active(session: Session, user_id: uuid.UUID, active: bool, *, actor_id: 
         raise PermissionDenied("You can't deactivate your own account.")
     user = _get(session, user_id)
     user.is_active = active
+    if not active:
+        from kanun_mitra.services import tokens
+
+        tokens.revoke_all(session, user_id)
     log_event(session, "user.activate" if active else "user.deactivate", actor_id=actor_id,
               target_type="user", target_id=user_id)
     return _info(user)
