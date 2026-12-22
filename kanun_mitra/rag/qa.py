@@ -74,6 +74,79 @@ def generate_refined_query(
         return [user_query]
 
 
+class RetrievalError(RuntimeError):
+    """Retrieval produced no usable context; the message is user-facing."""
+
+
+def answer_generation_kwargs() -> dict:
+    """LLM settings for the final answer (shared by the blocking and streaming paths)."""
+    return dict(
+        system_instruction=config.RAG_SYSTEM_PROMPT,
+        temperature=config.GEN_CONFIG["temperature"],
+        top_p=config.GEN_CONFIG["top_p"],
+        top_k=config.GEN_CONFIG["top_k"],
+        # max_output_tokens=config.GEN_CONFIG["max_output_tokens"],
+    )
+
+
+def retrieve_context(
+    user_query: str,
+    refined_queries: Optional[List[str]] = None,
+    collection_name: Optional[str] = None,
+    organization_id: Optional[str] = None,
+) -> List[dict]:
+    """
+    1. Extract filters  2. Parallel hybrid search (original + refined queries)
+    3. RRF fusion  4. Re-ranking.  Returns the final docs; raises RetrievalError otherwise.
+
+    `organization_id` scopes searches on the organization collection (required there).
+    """
+    dense_model = resources.get_dense_model()
+    sparse_model = resources.get_sparse_model()
+    client_qdrant = resources.get_qdrant_client()
+    if not dense_model or not sparse_model or not client_qdrant:
+        raise RetrievalError("System Error: Missing Models or Database Connection.")
+
+    page_filter = extract_page_number(user_query)
+    search_queries = refined_queries if refined_queries else [user_query]
+
+    all_results = []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        future_to_query = {
+            executor.submit(
+                perform_hybrid_search, q, client_qdrant, dense_model, sparse_model, page_filter, collection_name,
+                organization_id,
+            ): q for q in search_queries
+        }
+        for future in as_completed(future_to_query):
+            res = future.result()
+            if res:
+                all_results.append(res)
+
+    if not all_results:
+        raise RetrievalError("No matching content found in documents.")
+
+    fused_docs = rrf_fusion(all_results)
+    final_docs = rerank_documents(user_query, fused_docs, top_k=config.TOP_K_RERANK)
+    if not final_docs:
+        raise RetrievalError("No relevant context found after re-ranking.")
+    return final_docs
+
+
+def build_answer_prompt(user_query: str, chat_history: Optional[list], docs: List[dict]) -> str:
+    """CONVERSATION HISTORY (optional) + CONTEXT + USER QUESTION."""
+    full_context = "\n\n".join(f"[Source: {d['legal_act_name']}]: {d['chunk']}" for d in docs)
+    logging.debug(f"FULL_CONTEXT:\n{full_context}")
+    history = format_chat_history(chat_history)
+    history_block = f"CONVERSATION HISTORY (for reference only; answer from CONTEXT):\n{history}\n\n" if history else ""
+    return f"{history_block}CONTEXT:\n{full_context}\n\nUSER QUESTION: {user_query}"
+
+
+GENERATION_ERROR_MESSAGE = (
+    "I encountered an error generating the answer due to high server load. Please try again in a moment."
+)
+
+
 def query_qdrant_rag(
     user_query: str,
     chat_history: list,
@@ -84,84 +157,22 @@ def query_qdrant_rag(
     organization_id: Optional[str] = None,
 ):
     """
-    Main Orchestrator:
-    1. Extract Filters
-    2. Parallel Search (Original + Refined Queries)
-    3. RRF Fusion
-    4. Re-ranking
-    5. Final Generation
-
-    `organization_id` scopes searches on the organization collection (required there).
-    `meta` (optional, out-param) receives {"llm_provider": <provider used>}.
+    Retrieve context (see `retrieve_context`), then generate the final answer.
+    Returns (answer, docs). `meta` (optional, out-param) receives {"llm_provider": <provider used>}.
     """
-    
-    # Load Resources
-    dense_model = resources.get_dense_model()
-    sparse_model = resources.get_sparse_model()
-    client_qdrant = resources.get_qdrant_client()
-
-    if not dense_model or not sparse_model or not client_qdrant:
-        return "System Error: Missing Models or Database Connection.", []
-
-    # 1. Pre-Filtering
-    page_filter = extract_page_number(user_query)
-    
-    search_queries = refined_queries if refined_queries else [user_query]
-    
-    # 2. Parallel Retrieval
-    all_results = []
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        future_to_query = {
-            executor.submit(
-                perform_hybrid_search, q, client_qdrant, dense_model, sparse_model, page_filter, collection_name,
-                organization_id,
-            ): q for q in search_queries
-        }
-        
-        for future in as_completed(future_to_query):
-            res = future.result()
-            if res:
-                all_results.append(res)
-
-    if not all_results:
-        return "No matching content found in documents.", []
-
-    # 3. RRF Fusion
-    fused_docs = rrf_fusion(all_results)
-
-    # 4. Re-Ranking
-    final_docs = rerank_documents(user_query, fused_docs, top_k=config.TOP_K_RERANK)
-
-    if not final_docs:
-        return "No relevant context found after re-ranking.", []
-
-    # 5. Construct Context
-    context_parts = []
-    for d in final_docs:
-        context_parts.append(f"[Source: {d['legal_act_name']}]: {d['chunk']}")
-    
-    full_context = "\n\n".join(context_parts)
-    logging.debug(f"FULL_CONTEXT:\n{full_context}")
-
-    # 6. Final Generation (Gemini retry logic; auto mode may fall back to Ollama)
-    history = format_chat_history(chat_history)
-    history_block = f"CONVERSATION HISTORY (for reference only; answer from CONTEXT):\n{history}\n\n" if history else ""
-    final_prompt = f"{history_block}CONTEXT:\n{full_context}\n\nUSER QUESTION: {user_query}"
-
     try:
-        response = generate(
-            final_prompt,
-            system_instruction=config.RAG_SYSTEM_PROMPT,
-            temperature=config.GEN_CONFIG["temperature"],
-            top_p=config.GEN_CONFIG["top_p"],
-            top_k=config.GEN_CONFIG["top_k"],
-            # max_output_tokens=config.GEN_CONFIG["max_output_tokens"],
-            provider=llm_provider,
-        )
+        final_docs = retrieve_context(user_query, refined_queries, collection_name, organization_id)
+    except RetrievalError as e:
+        return str(e), []
+
+    final_prompt = build_answer_prompt(user_query, chat_history, final_docs)
+    try:
+        # Gemini retry logic; auto mode may fall back to Ollama
+        response = generate(final_prompt, provider=llm_provider, **answer_generation_kwargs())
         if meta is not None:
             meta["llm_provider"] = response.provider
         return response.text, final_docs
 
     except Exception as e:
         logging.error(f"LLM Generation Failed after retries: {e}")
-        return "I encountered an error generating the answer due to high server load. Please try again in a moment.", final_docs
+        return GENERATION_ERROR_MESSAGE, final_docs

@@ -11,7 +11,7 @@ keeps being tried rather than failing every user's request for the whole cooldow
 """
 import logging
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 from google import genai
 from google.genai import types
@@ -113,3 +113,32 @@ def generate(
         # e.g. safety block / empty candidate: treat as failure so auto mode can fall back
         raise RuntimeError("Gemini returned an empty response (possibly blocked).")
     return response.text
+
+
+def generate_stream(
+    prompt: str,
+    system_instruction: Optional[str] = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+) -> Iterator[str]:
+    """Stream text deltas from Gemini. Opening the stream is retried on 429; errors trip the breaker."""
+    client = get_client()
+    if client is None:
+        raise RuntimeError("Gemini client is not available (missing or invalid GEMINI_API_KEY).")
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction, temperature=temperature, top_p=top_p, top_k=top_k,
+    )
+
+    def _open():
+        return client.models.generate_content_stream(model=settings.LLM_MODEL, contents=prompt, config=config)
+
+    try:
+        stream = _execute_with_retry(_open)
+        for chunk in stream:
+            text = getattr(chunk, "text", None)
+            if text:
+                yield text
+    except Exception as e:
+        _trip_breaker(e)
+        raise

@@ -10,7 +10,7 @@ Provider modes (`LLM_PROVIDER` in .env, or a per-call `provider` override):
 """
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Iterator, Optional
 
 from kanun_mitra.config import settings
 from kanun_mitra.llm import gemini
@@ -75,3 +75,57 @@ def generate(
         )
 
     return LLMResponse(ollama_provider.generate(prompt, **kwargs), "ollama")
+
+
+@dataclass
+class LLMStream:
+    """A started stream: `provider` is fixed before the first token is yielded."""
+    provider: str
+    chunks: Iterator[str]
+
+
+def _start(open_stream: Callable[[], Iterator[str]]) -> Iterator[str]:
+    """Open a stream and pull its first chunk eagerly, so failures surface before any output."""
+    it = iter(open_stream())
+    try:
+        first = next(it)
+    except StopIteration:
+        raise RuntimeError("The model returned an empty response.") from None
+
+    def _chain():
+        yield first
+        yield from it
+
+    return _chain()
+
+
+def generate_stream(
+    prompt: str,
+    *,
+    system_instruction: Optional[str] = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+    provider: Optional[str] = None,
+) -> LLMStream:
+    """Streaming variant of `generate`. Same fallback rules, decided before the first token:
+    an error while opening Gemini (or an empty stream) falls back to Ollama in auto mode;
+    an error after the first token propagates to the consumer."""
+    kwargs = dict(system_instruction=system_instruction, temperature=temperature, top_p=top_p, top_k=top_k)
+    mode = resolve_provider(provider)
+
+    if mode == "gemini":
+        return LLMStream("gemini", _start(lambda: gemini.generate_stream(prompt, **kwargs)))
+    if mode == "ollama":
+        return LLMStream("ollama", _start(lambda: ollama_provider.generate_stream(prompt, **kwargs)))
+
+    if gemini.is_available(respect_cooldown=ollama_provider.is_configured()):
+        try:
+            return LLMStream("gemini", _start(lambda: gemini.generate_stream(prompt, **kwargs)))
+        except Exception as e:
+            if not ollama_provider.is_configured():
+                raise
+            logging.warning(f"Gemini stream failed ({type(e).__name__}: {e}); falling back to Ollama.")
+    elif not ollama_provider.is_configured():
+        raise LLMUnavailableError("No LLM provider available: set GEMINI_API_KEY and/or OLLAMA_MODEL in .env.")
+    return LLMStream("ollama", _start(lambda: ollama_provider.generate_stream(prompt, **kwargs)))

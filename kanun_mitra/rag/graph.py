@@ -131,3 +131,39 @@ def run_rag_with_graph(
         result_state.get("timings"),
         result_state.get("refined_queries") 
     )
+
+
+# -------------------- STREAMING PATH (API) --------------------
+
+@dataclass
+class PreparedAnswer:
+    """Everything needed to stream the final answer: refine + retrieve already ran."""
+    user_query: str
+    refined_queries: List[str]
+    docs: List[Dict[str, Any]]
+    prompt: Optional[str]                 # None when retrieval failed (see `message`)
+    message: Optional[str] = None         # user-facing reason when there is nothing to generate from
+    timings: Dict[str, Any] = field(default_factory=dict)
+
+
+def prepare_answer(
+    user_query: str,
+    chat_history: list,
+    collection_name: str = None,
+    llm_provider: Optional[str] = None,
+    organization_id: Optional[str] = None,
+) -> PreparedAnswer:
+    """Run query refinement and retrieval (the same steps as the graph), but not the final LLM call."""
+    state = {"user_query": user_query, "chat_history": chat_history or [], "timings": {}, "llm_provider": llm_provider}
+    refine_query_node(state)
+
+    start = time.time()
+    org = str(organization_id) if organization_id else None
+    try:
+        docs = qa.retrieve_context(user_query, state["refined_queries"], collection_name, org)
+    except qa.RetrievalError as e:
+        state["timings"]["retrieve_ms"] = (time.time() - start) * 1000
+        return PreparedAnswer(user_query, state["refined_queries"], [], None, str(e), state["timings"])
+    state["timings"]["retrieve_ms"] = (time.time() - start) * 1000
+    prompt = qa.build_answer_prompt(user_query, chat_history or [], docs)
+    return PreparedAnswer(user_query, state["refined_queries"], docs, prompt, None, state["timings"])
