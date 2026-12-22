@@ -174,3 +174,80 @@ def test_cooldown_ignored_without_ollama_fallback(monkeypatch):
         assert client.generate("q2").text == "recovered"  # still tried Gemini
     finally:
         gemini.reset_breaker()
+
+
+# ---------------- streaming ----------------
+def _stream_of(*items):
+    def gen(prompt, **kw):
+        for item in items:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    return gen
+
+
+def test_stream_falls_back_before_first_token(monkeypatch):
+    from kanun_mitra.llm import gemini, ollama_provider
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(gemini, "is_available", lambda respect_cooldown=True: True)
+    monkeypatch.setattr(gemini, "generate_stream", _stream_of(RuntimeError("quota")))
+    monkeypatch.setattr(ollama_provider, "is_configured", lambda: True)
+    monkeypatch.setattr(ollama_provider, "generate_stream", _stream_of("local", " answer"))
+    s = client.generate_stream("q")
+    assert s.provider == "ollama" and "".join(s.chunks) == "local answer"
+
+
+def test_stream_empty_gemini_response_falls_back(monkeypatch):
+    from kanun_mitra.llm import gemini, ollama_provider
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(gemini, "is_available", lambda respect_cooldown=True: True)
+    monkeypatch.setattr(gemini, "generate_stream", _stream_of())
+    monkeypatch.setattr(ollama_provider, "is_configured", lambda: True)
+    monkeypatch.setattr(ollama_provider, "generate_stream", _stream_of("ok"))
+    assert client.generate_stream("q").provider == "ollama"
+
+
+def test_stream_error_after_first_token_propagates(monkeypatch):
+    from kanun_mitra.llm import gemini, ollama_provider
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(gemini, "is_available", lambda respect_cooldown=True: True)
+    monkeypatch.setattr(gemini, "generate_stream", _stream_of("partial", RuntimeError("cut")))
+    monkeypatch.setattr(ollama_provider, "is_configured", lambda: True)
+    s = client.generate_stream("q")
+    assert s.provider == "gemini"
+    assert next(s.chunks) == "partial"
+    with pytest.raises(RuntimeError, match="cut"):
+        next(s.chunks)
+
+
+def test_stream_without_fallback_raises(monkeypatch):
+    from kanun_mitra.llm import gemini, ollama_provider
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(gemini, "is_available", lambda respect_cooldown=True: False)
+    monkeypatch.setattr(ollama_provider, "is_configured", lambda: False)
+    with pytest.raises(client.LLMUnavailableError):
+        client.generate_stream("q")
+
+
+def test_gemini_stream_trips_breaker_on_auth_error(monkeypatch):
+    from types import SimpleNamespace
+
+    from google.genai import errors
+
+    from kanun_mitra.llm import gemini
+
+    def opener(**kw):
+        raise errors.ClientError(401, {"error": {"message": "bad key"}})
+
+    monkeypatch.setattr(gemini, "get_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content_stream=opener)))
+    gemini.reset_breaker()
+    try:
+        with pytest.raises(errors.ClientError):
+            list(gemini.generate_stream("x"))
+        assert gemini.in_cooldown()
+    finally:
+        gemini.reset_breaker()

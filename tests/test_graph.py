@@ -55,3 +55,39 @@ def test_history_reaches_prompts(monkeypatch):
     monkeypatch.setattr(qa, "generate", lambda prompt, **kw: prompts.append(prompt) or LLMResponse("a\nb", "ollama"))
     qa.generate_refined_query("what about overtime?", chat_history=[{"role": "user", "content": "working hours?"}])
     assert "working hours?" in prompts[-1] and "what about overtime?" in prompts[-1]
+
+
+def test_prepare_answer_matches_the_blocking_pipeline(monkeypatch):
+    """The streaming path must retrieve the same docs and build the same prompt as query_qdrant_rag."""
+    from kanun_mitra.rag import qa
+
+    docs = [{"chunk": "Overtime is 1.5x.", "legal_act_name": "Labour Act", "page_number": 3, "score": 0.9, "id": 1}]
+    calls = []
+    monkeypatch.setattr(qa, "generate_refined_query", lambda q, **kw: [q, "variant"])
+    monkeypatch.setattr(qa, "retrieve_context", lambda q, refined, coll, org: calls.append((q, refined, coll, org)) or docs)
+    prompts = []
+
+    class _Resp:
+        text, provider = "answer", "ollama"
+
+    monkeypatch.setattr(qa, "generate", lambda prompt, **kw: prompts.append(prompt) or _Resp())
+
+    history = [{"role": "user", "content": "earlier question"}]
+    answer, blocking_docs, *_ = graph.run_rag_with_graph("overtime?", history, collection_name="c", organization_id="o")
+    prepared = graph.prepare_answer("overtime?", history, "c", None, "o")
+    assert prepared.docs == blocking_docs == docs
+    assert prepared.prompt == prompts[0]
+    assert calls[0] == calls[1] == ("overtime?", ["overtime?", "variant"], "c", "o")
+
+
+def test_prepare_answer_reports_retrieval_failure(monkeypatch):
+    from kanun_mitra.rag import qa
+
+    monkeypatch.setattr(qa, "generate_refined_query", lambda q, **kw: [q])
+
+    def nothing(*a):
+        raise qa.RetrievalError("No matching content found in documents.")
+
+    monkeypatch.setattr(qa, "retrieve_context", nothing)
+    prepared = graph.prepare_answer("q", [], "c")
+    assert prepared.prompt is None and prepared.message.startswith("No matching") and prepared.docs == []

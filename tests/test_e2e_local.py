@@ -71,49 +71,51 @@ def test_ingest_query_and_rules_with_ollama(local_stack, make_pdf):
     assert not audit.startswith("Audit failed")
 
 
-def test_org_flow_with_postgres_and_history(local_stack, make_pdf, seeded, db):
-    """Admin ingests into their org; employee queries it (history persisted, follow-up resolved)."""
-    import uuid
+def test_org_flow_through_the_api(local_stack, make_pdf, seeded):
+    """Through the HTTP API with real models + Ollama: admin uploads (202 + background ingestion),
+    the employee gets streamed answers, history persists and resolves a follow-up question."""
+    from fastapi.testclient import TestClient
 
-    from kanun_mitra.config import settings
-    from kanun_mitra.db.models import AssistantKind, DocumentTarget
-    from kanun_mitra.ingestion.pipeline import ingest_documents_to_qdrant
-    from kanun_mitra.rag.graph import run_rag_with_graph
-    from kanun_mitra.services import chat as chat_svc
-    from kanun_mitra.services import organizations as org_svc
-    from kanun_mitra.services.authz import IngestTarget
+    from kanun_mitra.api.app import create_app
+    from tests.api.conftest import login, parse_sse
 
-    with db() as s:
-        org = org_svc.get_org_by_slug(s, "default-organization")
+    api = TestClient(create_app(warm_models=False))
+    admin = {"Authorization": f"Bearer {login(api, 'admin1')['access_token']}"}
+    emp = {"Authorization": f"Bearer {login(api, 'employee1')['access_token']}"}
+    (org,) = api.get("/api/v1/me/orgs", headers=emp).json()
+
     filler = "\n".join(f"Internal note {i} for staff of the company." for i in range(12))
     pdf = make_pdf([
         "Staff Handbook\nRemote work is allowed up to 2 days per week with manager approval.\n" + filler,
         "Annual leave: employees receive 18 days of paid annual leave per year.\n" + filler,
     ], name="handbook.pdf")
-    res = ingest_documents_to_qdrant([str(pdf)], IngestTarget(DocumentTarget.ORGANIZATION, org.id), actor=seeded["admin1"])
-    assert res[0].status == "ingested"
+    up = api.post("/api/v1/documents", headers=admin, data={"target": "organization", "organization_id": org["id"]},
+                  files=[("files", ("handbook.pdf", pdf.read_bytes(), "application/pdf"))])
+    assert up.status_code == 202
+    doc = api.get(f"/api/v1/documents/{up.json()['files'][0]['document_id']}", headers=admin).json()
+    assert doc["status"] == "ready" and doc["chunk_count"] > 0, doc
 
-    emp_id = uuid.UUID(seeded["employee1"]["id"])
-    q1 = "How many remote work days are allowed per week?"
-    a1, docs1, timings, _ = run_rag_with_graph(q1, [], collection_name=settings.ORGANIZATION_COLLECTION_NAME,
-                                               organization_id=str(org.id))
-    print("\nORG ANSWER 1:\n", a1[:400])
-    assert timings["llm_provider"] == "ollama" and docs1 and "2" in a1
+    chat = api.post("/api/v1/chats", headers=emp, json={"assistant": "organization", "organization_id": org["id"]}).json()
 
-    with db() as s:
-        chat = chat_svc.get_or_create_latest_session(s, emp_id, AssistantKind.ORGANIZATION, org.id)
-        chat_svc.add_message(s, chat.id, emp_id, "user", q1)
-        chat_svc.add_message(s, chat.id, emp_id, "assistant", a1)
-    with db() as s:
-        history = chat_svc.get_messages(s, chat.id, emp_id)
-    assert [m["role"] for m in history] == ["user", "assistant"]
+    def ask(question):
+        events = parse_sse(api.post(f"/api/v1/chats/{chat['id']}/messages", headers=emp,
+                                    json={"content": question}).text)
+        tokens = [d for e, d in events if e == "token"]
+        done = next(d for e, d in events if e == "done")
+        return "".join(tokens), len(tokens), done
 
-    a2, docs2, _, refined = run_rag_with_graph("And how many days of annual leave?", history,
-                                               collection_name=settings.ORGANIZATION_COLLECTION_NAME,
-                                               organization_id=str(org.id))
-    print("\nORG ANSWER 2:\n", a2[:400], "\nREFINED:", refined)
+    a1, n1, done1 = ask("How many remote work days are allowed per week?")
+    print("\nORG ANSWER 1:\n", a1[:400], "\nTIMINGS:", done1["timings"])
+    assert done1["llm_provider"] == "ollama" and n1 > 1 and "2" in a1  # streamed in several chunks
+
+    a2, _, done2 = ask("And how many days of annual leave?")
+    print("\nORG ANSWER 2:\n", a2[:400], "\nREFINED:", done2["refined_queries"])
     assert "18" in a2
 
-    # The same question without a tenant never touches org data
-    a3, docs3, _, _ = run_rag_with_graph(q1, [], collection_name=settings.ORGANIZATION_COLLECTION_NAME)
-    assert docs3 == []
+    msgs = api.get(f"/api/v1/chats/{chat['id']}/messages", headers=emp).json()
+    assert msgs["total"] == 4
+
+    # A user outside the organization can't query it
+    outsider = {"Authorization": f"Bearer {login(api, 'user1')['access_token']}"}
+    assert api.post("/api/v1/chats", headers=outsider,
+                    json={"assistant": "organization", "organization_id": org["id"]}).status_code == 403

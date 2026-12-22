@@ -85,12 +85,6 @@ def db(db_url):
         configure_engine(db_url)
     with db_engine.get_engine().begin() as conn:
         conn.execute(text(f"TRUNCATE {_TABLES} RESTART IDENTITY CASCADE"))
-    try:
-        from kanun_mitra.ui.components import clear_org_caches
-
-        clear_org_caches()
-    except Exception:
-        pass
     return session_scope
 
 
