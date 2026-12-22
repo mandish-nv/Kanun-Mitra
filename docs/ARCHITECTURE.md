@@ -290,7 +290,7 @@ The synchronous library entry point used by the CLI and tests is `ingestion.pipe
    - `mark_ready` with page and chunk counts, or `mark_failed` with the error.
 4. Returns an `IngestResult` per file. The module has no Streamlit imports.
 
-Failure handling: if a file fails after some batches were written, its partial points are deleted before the row is marked `failed`. Each batch sends a heartbeat; a row with no progress for `INGEST_STALE_MINUTES` (a crashed process) is expired to `failed` on the next upload so it never blocks a re-upload. Status changes are atomic and only allowed from `processing`.
+Failure handling: if a file fails after some batches were written, its partial points are deleted before the row is marked `failed`. While a job waits for the ingestion lock and while it runs, a keepalive thread heartbeats its row every `INGEST_KEEPALIVE_SECONDS`, and each batch also checks that the row is still `processing` (a deleted document aborts). A row with no heartbeat for `INGEST_STALE_MINUTES` therefore belongs to a dead process: the next upload, or the next API start, marks it `failed` **and deletes its partial vectors**, so it neither blocks a re-upload nor leaves half a document searchable. Status changes are atomic and only allowed from `processing`. If a multi-file upload request fails before its jobs are scheduled, the files it already registered are marked `failed` immediately.
 
 `delete_document(document_id)` (active developers only) removes the document's points by a `document_id` filter, marks the row `deleted` (audited), then deletes again: an ingestion still running for that document aborts at its next heartbeat and can't resurrect it.
 
@@ -299,7 +299,7 @@ Failure handling: if a file fails after some batches were written, its partial p
 
 | Mode | Behaviour |
 |---|---|
-| `gemini` | Gemini only. Retries 429/RESOURCE_EXHAUSTED with exponential backoff. |
+| `gemini` | Gemini only. Retries 429/RESOURCE_EXHAUSTED with exponential backoff (for streams: until the first chunk arrives). |
 | `ollama` | Local Ollama only (`OLLAMA_MODEL`, `num_ctx = OLLAMA_NUM_CTX`). |
 | `auto` | Uses Gemini if it's available. Falls back to Ollama when the key is missing, the client fails, a call still fails after retries, or the response is empty. |
 
@@ -330,8 +330,9 @@ Chunks ingested before multi-tenancy are tagged with `python -m kanun_mitra.cli 
 - A chunk that crosses a page boundary is stored under its starting page only, so "page N" questions can miss it. Adding `page_end` and a range filter would fix this.
 - Embedded Qdrant (`QDRANT_PATH`) locks its folder to one process and ignores payload indexes; use it for development only.
 - No login rate limiting yet (failures are audited). Planned with the Redis phase of the FastAPI plan.
-- Background ingestion runs inside the API process (`BackgroundTasks`): run one API worker; an API restart mid-ingestion leaves the row `processing` until it is expired as stale (`INGEST_STALE_MINUTES`, also checked at startup). A Redis-backed worker is the next phase.
-- Uploads are held in memory until processed (bounded by `MAX_UPLOAD_MB` per file).
+- Background ingestion runs inside the API process (`BackgroundTasks`): run one API worker. A restart mid-ingestion loses the job; its row expires `INGEST_STALE_MINUTES` later (vectors removed) and the file can be uploaded again. A Redis-backed worker is the next phase.
+- Uploads are held in memory until processed (bounded by `MAX_UPLOAD_MB` per file, checked after the multipart body is received; put a request-size limit on the reverse proxy in production).
+- Access tokens are stateless: after logout or a password reset, an already-issued access token keeps working until it expires (`JWT_ACCESS_MINUTES`, default 15). Deactivation and role changes apply immediately, because every request re-loads the user. Expired refresh-token rows are not pruned yet.
 
 ## 9. Conventions
 - `app.py` and `pages/` stay at the repo root, because Streamlit discovers pages relative to the entrypoint. Business logic lives in `kanun_mitra/`.
@@ -339,6 +340,7 @@ Chunks ingested before multi-tenancy are tagged with `python -m kanun_mitra.cli 
 - Pages talk to the backend only through `kanun_mitra.ui.api_client`; new backend features get an endpoint first.
 - Write business rules as services taking a `Session`, with no Streamlit or FastAPI. Routers stay thin: validate, authorize, call services, map errors. Open transactions with `with session_scope() as s:` (or the `get_db` dependency).
 - Anything that must survive a failed request (audit of failed logins, token-reuse revocation) commits in its own `session_scope()` before the error response is raised.
+- Inject sessions with `Depends(get_db, scope="function")` only (it commits before the response is sent); `current_user` uses its own short transaction. Never hold a session across a streamed body, a background task or a model call: open a short `session_scope()` where needed.
 - API changes update `tests/api/openapi_snapshot.json` deliberately (`UPDATE_OPENAPI_SNAPSHOT=1`).
 - Schema changes require an Alembic migration (`alembic revision --autogenerate -m "..."`), reviewed before commit.
 - Paths are resolved from `config.settings.PROJECT_ROOT`, never from the current working directory.

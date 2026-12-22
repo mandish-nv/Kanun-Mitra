@@ -263,7 +263,8 @@ cp .env.example .env
 | `INGEST_BATCH_SIZE` | `64` | Chunks per embedding/upsert batch |
 | `GEMINI_COOLDOWN_SECONDS` | `600` | Skip Gemini after auth errors (401/403), when Ollama is configured |
 | `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Skip Gemini after exhausted rate-limit retries, when Ollama is configured |
-| `INGEST_STALE_MINUTES` | `30` | A document stuck in `processing` this long (e.g. crashed upload) is marked failed so it can be re-uploaded |
+| `INGEST_STALE_MINUTES` | `10` | A `processing` document with no heartbeat this long (its process died) is marked failed, its partial vectors are removed, and it can be re-uploaded |
+| `INGEST_KEEPALIVE_SECONDS` | `60` | How often a live ingestion job (queued or running) heartbeats; keep well below `INGEST_STALE_MINUTES` |
 | `API_BASE_URL` | `http://localhost:8000` | Where the Streamlit UI reaches the API |
 | `API_TIMEOUT_SECONDS` | `600` | UI → API request timeout (rule generation can be slow on a local model) |
 | `JWT_SECRET` | – (random per process) | **Set in production**: a long random value (≥ 32 bytes). Empty = development only; tokens die on restart |

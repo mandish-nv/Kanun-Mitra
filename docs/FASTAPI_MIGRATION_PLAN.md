@@ -84,7 +84,7 @@ Base path `/api/v1`. Every endpoint except login and health requires `Authorizat
 
 **Error mapping:** `ValidationError` → 422, `PermissionDenied` → 403, `NotFound` → 404, `Conflict` → 409, using one exception handler.
 
-**Dependencies:** `get_db()` yields a session per request (commit on success). `current_user()` decodes the JWT and loads the user, rejecting inactive users. `require_role("developer")` is a router dependency.
+**Dependencies:** `get_db()` yields a session per handler (`Depends(get_db, scope="function")`: committed before the response is sent). `current_user()` decodes the JWT and loads the user in its own short transaction, rejecting inactive users. `require_roles("developer")` is a router dependency.
 
 ### Auth details
 - Passwords stay bcrypt-hashed (already in place).
@@ -136,7 +136,7 @@ Each phase ships on its own and keeps the app working. (The per-page `API_BASE_U
 | Risk | Mitigation |
 |---|---|
 | Model memory × uvicorn workers | Few workers per box (models are CPU-bound anyway); move embeddings into the worker tier; or use a hosted embedding API later |
-| Long LLM calls tie up workers | Async endpoints with `run_in_threadpool` for the blocking SDK calls; timeouts; streaming |
+| Long LLM calls tie up workers | *Implemented:* sync `def` endpoints run in FastAPI's threadpool; answers stream; no DB connection is held during model calls. Remaining: per-request LLM timeouts, a job queue for rule books |
 | Tenant leaks through new endpoints | Every org-scoped endpoint resolves the org through `authz.can_query_org` / `can_ingest`; keep the search-level guard (no org id → no results); add API tests for cross-tenant access |
 | Token theft | Short access-token lifetime, refresh rotation and revocation, HTTPS only, tokens never in browser storage |
 | Two code paths during migration | The feature flag and parity tests (same inputs → same retrieval results) keep them in sync |
