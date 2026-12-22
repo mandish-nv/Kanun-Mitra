@@ -96,3 +96,12 @@ INGEST_BATCH_SIZE = _env_int("INGEST_BATCH_SIZE", 64)       # chunks per embeddi
 GEMINI_COOLDOWN_SECONDS = _env_int("GEMINI_COOLDOWN_SECONDS", 600)          # after auth/client errors
 GEMINI_RATE_LIMIT_COOLDOWN_SECONDS = _env_int("GEMINI_RATE_LIMIT_COOLDOWN_SECONDS", 60)  # after exhausted 429s
 INGEST_STALE_MINUTES = _env_int("INGEST_STALE_MINUTES", 30)  # 'processing' rows without heartbeat -> failed
+
+# ---------------- API (FastAPI backend) ----------------
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")  # used by the Streamlit UI
+API_TIMEOUT_SECONDS = _env_int("API_TIMEOUT_SECONDS", 600)
+JWT_SECRET = os.getenv("JWT_SECRET", "")          # empty -> random per process (development only)
+JWT_ACCESS_MINUTES = _env_int("JWT_ACCESS_MINUTES", 15)
+JWT_REFRESH_DAYS = _env_int("JWT_REFRESH_DAYS", 7)
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 50)
+API_CORS_ORIGINS = [o.strip() for o in os.getenv("API_CORS_ORIGINS", "").split(",") if o.strip()]
