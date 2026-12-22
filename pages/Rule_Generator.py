@@ -1,7 +1,8 @@
 import streamlit as st
-from rag_query import generate_compliant_rules
-import config
-from utils.ui_components import init_page
+
+from kanun_mitra import config
+from kanun_mitra.rag.rule_generator import generate_compliant_rules
+from kanun_mitra.ui.components import get_llm_provider_override, init_page
 
 user_info = init_page("Rule Generator")
 
@@ -38,7 +39,9 @@ if generate_btn:
         st.error("Please enter requirements.")
     else:
         with st.spinner("Generating compliant rules..."):
-            rules, audit, sources = generate_compliant_rules(industry, custom_input)
+            rules, audit, sources = generate_compliant_rules(
+                industry, custom_input, llm_provider=get_llm_provider_override(user_info)
+            )
             # Store results in session state to prevent loss on rerun
             st.session_state.generated_rules = {
                 "rules": rules,

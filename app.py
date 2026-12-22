@@ -1,6 +1,10 @@
-import streamlit as st
+"""Kanun Mitra entrypoint: login screen. Run with `streamlit run app.py`."""
 import time
-from utils.auth import Authentication
+
+import streamlit as st
+
+from kanun_mitra.auth import Authentication
+from kanun_mitra.config.settings import ASSETS_DIR
 
 # Global Page Config for the Login Screen
 st.set_page_config(
@@ -33,6 +37,11 @@ def main():
     else:
         # Login Form logic
         left_col, right_col = st.columns([2, 1])
+        with left_col:
+            try:
+                st.image(str(ASSETS_DIR / "images" / "RobotLaw.png"), width=580)
+            except Exception:
+                st.info("Legal AI System Ready")
         with right_col:
             st.markdown('<h1 style="text-align: center; color: #ffffff;">⚖️ Kanun Mitra</h1>', unsafe_allow_html=True)
             st.markdown('<h3 style="text-align: center; color: #ffffff;">Legal Assistance Portal</h3>', unsafe_allow_html=True)
@@ -48,12 +57,6 @@ def main():
                         st.rerun()
                     else:
                         st.error("Invalid credentials!")
-
-    with left_col:
-        try:
-            st.image("images/RobotLaw.png", width=580)
-        except:
-            st.info("Legal AI System Ready")
 
 if __name__ == "__main__":
     main()
