@@ -4,7 +4,7 @@ Reciprocal Rank Fusion across queries, and cross-encoder re-ranking.
 """
 import logging
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from qdrant_client import models
 
@@ -20,17 +20,36 @@ def extract_page_number(query: str) -> int | None:
     return None
 
 
+def build_filter(page_filter: Optional[int] = None, organization_id: Optional[str] = None) -> Optional[models.Filter]:
+    """Qdrant payload filter: tenant (organization_id) and/or explicit page number."""
+    must = []
+    if organization_id:
+        must.append(models.FieldCondition(key="organization_id", match=models.MatchValue(value=str(organization_id))))
+    if page_filter is not None:
+        must.append(models.FieldCondition(key="page_number", match=models.MatchValue(value=page_filter)))
+    return models.Filter(must=must) if must else None
+
+
 def perform_hybrid_search(
     query: str, 
     client, 
     dense_model, 
     sparse_model, 
     page_filter: int = None,
-    collection_name: str = None 
+    collection_name: str = None,
+    organization_id: Optional[str] = None,
 ) -> List[Dict]:
     """
     Executes a single hybrid search (Dense + Sparse) for a given query.
+
+    Searches on the organization collection are always scoped to `organization_id`
+    (tenant isolation); without one they return nothing.
     """
+    target_coll = collection_name or settings.COLLECTION_NAME
+    if target_coll == settings.ORGANIZATION_COLLECTION_NAME and not organization_id:
+        logging.error("Refusing to search the organization collection without an organization_id.")
+        return []
+
     try:
         # 1. Dense Embedding
         dense_query = dense_model.embed_query(query)
@@ -42,17 +61,8 @@ def perform_hybrid_search(
             values=sparse_embedding_obj.values.tolist()
         )
 
-        # 3. Construct Filter
-        qdrant_filter = None
-        if page_filter is not None:
-            qdrant_filter = models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="page_number",
-                        match=models.MatchValue(value=page_filter)
-                    )
-                ]
-            )
+        # 3. Construct Filter (tenant + optional page)
+        qdrant_filter = build_filter(page_filter=page_filter, organization_id=organization_id)
 
         # 4. Prefetch objects
         prefetch = [
@@ -71,8 +81,6 @@ def perform_hybrid_search(
         ]
 
         # 5. Execute Query
-        target_coll = collection_name or settings.COLLECTION_NAME 
-
         results = client.query_points(
             collection_name=target_coll, 
             prefetch=prefetch,
@@ -88,6 +96,7 @@ def perform_hybrid_search(
                 "chunk": point.payload.get("chunk", ""),
                 "legal_act_name":point.payload.get("legal_act_name","Nepal Act"),
                 "page_number": point.payload.get("page_number", "?"),
+                "source_file": point.payload.get("source_file"),
                 "score": point.score, 
                 "id": point.id
             })

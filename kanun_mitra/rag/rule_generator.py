@@ -11,12 +11,15 @@ def generate_compliant_rules(
     rule_context_key: str,
     custom_rules: str,
     llm_provider: Optional[str] = None,
+    meta: Optional[Dict] = None,
 ) -> Tuple[str, str, List[Dict]]:
     """
     1. Refines query using industry mandatory rules.
     2. Retrieves laws via Hybrid Search.
     3. Generates a structured Rule Book.
     4. Audits the Rule Book for compliance.
+
+    `meta` (optional, out-param) receives {"llm_provider": <provider used>}.
     """
     dense_model = resources.get_dense_model()
     sparse_model = resources.get_sparse_model()
@@ -58,12 +61,15 @@ def generate_compliant_rules(
     """
 
     try:
-        generated_rules = generate(
+        rule_response = generate(
             gen_prompt,
             system_instruction=config.RULE_GENERATION_PROMPT,
             temperature=0.3,
             provider=llm_provider,
-        ).text
+        )
+        generated_rules = rule_response.text
+        if meta is not None:
+            meta["llm_provider"] = rule_response.provider
     except Exception as e:
         return f"Error generating rules: {e}", "", final_docs
 

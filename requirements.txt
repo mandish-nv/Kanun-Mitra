@@ -22,6 +22,12 @@ sentence-transformers>=3.0
 pymupdf>=1.24
 pymupdf4llm>=0.0.17
 
+# --- Database ---
+sqlalchemy>=2.0.30   # postgresql_nulls_not_distinct (needs PostgreSQL 15+)
+alembic>=1.13
+psycopg[binary]>=3.1
+bcrypt>=4.0
+
 # --- LLM providers ---
 google-genai>=1.0
 ollama>=0.4

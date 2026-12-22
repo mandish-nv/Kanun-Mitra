@@ -2,7 +2,7 @@
 
 Kanun Mitra is an AI-driven legal assistant that helps users understand Nepal's laws, gives clear, cited answers, and helps organizations stay legally compliant. It turns Nepal's complex legal system into a conversational experience, and it can draft compliant organizational rule books.
 
-Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: PDFs are converted to Markdown, chunked, embedded with **dense + sparse** vectors in **Qdrant**, and retrieved with multi-query search, **Reciprocal Rank Fusion** and **cross-encoder re-ranking**. A **LangGraph** pipeline orchestrates the steps. Answers come from **Google Gemini**, with automatic fallback to a local **Ollama** model.
+Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: PDFs are converted to Markdown, chunked, embedded with **dense + sparse** vectors in **Qdrant**, and retrieved with multi-query search, **Reciprocal Rank Fusion** and **cross-encoder re-ranking**. A **LangGraph** pipeline orchestrates the steps. Answers come from **Google Gemini**, with automatic fallback to a local **Ollama** model. **Postgres** stores users, organizations, the document registry, chat history, rule books and an audit log. Organization documents are isolated per tenant.
 
 ---
 
@@ -11,11 +11,13 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 | Feature | Description |
 |---|---|
 | 📜 **Legal Assistant** | Chat over ingested Nepali laws, with source chunks, page numbers and search transparency. |
-| 🏢 **Organization Assistant** | Chat over an organization's own documents (separate collection). |
-| 📄 **Document Ingestion** | Upload PDFs. Admin uploads go to the organization collection; other uploads go to the legal collection. |
-| ⚙️ **Rule Generator** | Builds a structured rule book for an industry from retrieved laws, industry mandates and custom requirements, then runs an automated compliance audit. |
-| 🔐 **Role-based access** | `user`, `employee`, `admin` and `developer` roles see different pages. |
-| 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. Admins and developers can switch provider from the sidebar. |
+| 🏢 **Organization Assistant** | Chat over **one organization's** documents. Employees see their organization; admins pick among organizations they own; developers can pick any. |
+| 📄 **Document Ingestion** | Developers upload to the legal knowledge base or any organization; admins upload only to organizations they own. Batched embedding; duplicates skipped by content hash. |
+| 💾 **Persistent chats** | Conversations are saved per user, assistant and organization. Recent turns feed follow-up questions; only the latest 20 messages render, with older ones on demand. |
+| ⚙️ **Rule Generator** | Builds a structured rule book for an industry from retrieved laws, industry mandates and custom requirements, then runs an automated compliance audit. Results are saved to your history. |
+| 🛠️ **Developer Dashboard** | Manage organizations and owners, users and roles, employee memberships, ingested documents, and the audit log. |
+| 🔐 **Role-based access** | Enforced on every page, including direct URL access, and re-checked against the database on every interaction (deactivation or role changes apply immediately). Passwords are bcrypt-hashed; logins and changes are audited. |
+| 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. After an auth error or exhausted rate limit, Gemini is skipped for a cooldown period while Ollama handles requests. Admins and developers can switch provider from the sidebar. |
 | 🎯 **Page filtering** | Queries such as "what does page 10 say" are restricted to chunks that start on that page, using a Qdrant payload filter. |
 
 ## Technology stack
@@ -31,6 +33,7 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 | PDF parsing | [pymupdf4llm](https://pypi.org/project/pymupdf4llm/) → Markdown, per page |
 | Chunking | LangChain `MarkdownHeaderTextSplitter` + `RecursiveCharacterTextSplitter` (600/60) |
 | LLM | Google Gemini (`google-genai`) with local [Ollama](https://ollama.com) fallback |
+| Database | PostgreSQL 16 via SQLAlchemy 2.0 + Alembic (psycopg 3); bcrypt password hashing |
 
 ---
 
@@ -44,6 +47,7 @@ flowchart LR
         OA["Organization Assistant"]
         DI["Document Ingestion"]
         RG["Rule Generator"]
+        DD["Developer Dashboard"]
     end
 
     subgraph PKG["kanun_mitra package"]
@@ -56,19 +60,24 @@ flowchart LR
         ING["ingestion.pipeline"]
         LLM["llm.client router"]
         RES["core.resources"]
+        SVC["services<br/>users · orgs · authz · documents · chat · rulebooks · audit"]
         CFG["config (used by all)"]
     end
 
     subgraph EXT["External services"]
         QD[("Qdrant")]
+        PG[("Postgres")]
         GEM["Gemini API"]
         OLL["Ollama local"]
     end
 
-    APP --> AUTH
+    APP --> AUTH --> SVC
     LA & OA --> UIC --> GRAPH --> QA
+    UIC --> SVC
     RG --> RULES
-    DI --> ING
+    RG & DD --> SVC
+    DI --> ING --> SVC
+    SVC --> PG
     QA & RULES --> SEARCH
     QA & RULES --> LLM
     SEARCH --> RES
@@ -100,11 +109,13 @@ flowchart LR
     PDF["PDF upload"] --> MD["pymupdf4llm<br/>Markdown per page"]
     MD --> H["Header split<br/># act, ## section"]
     H --> C["Recursive split<br/>600 chars / 60 overlap"]
-    C --> E["Dense + sparse embeddings"]
-    E --> U["Upsert to Qdrant<br/>legal or organization collection"]
+    PDF --> REG["Postgres documents row<br/>SHA-256 dedupe, status"]
+    C --> E["Batched dense + sparse embeddings"]
+    E --> U["Batched upserts to Qdrant<br/>legal, or organization + organization_id"]
+    U --> DONE["documents row → ready<br/>page and chunk counts"]
 ```
 
-Each point's payload contains `chunk`, `page_number` (1-based, the chunk's source page), `source_file`, `legal_act_name`, `global_chunk_id` (per document) and `file_chunk_id` (continuous sequence). Integer payload indexes are created on `page_number`, `file_chunk_id` and `global_chunk_id`.
+Each point's payload contains `chunk`, `page_number` (1-based, the page the chunk starts on), `source_file`, `legal_act_name`, `document_id`, `global_chunk_id` (per document) and `file_chunk_id` (continuous sequence). Organization chunks also carry `organization_id`. Indexes: integer on `page_number`, `file_chunk_id`, `global_chunk_id`; keyword on `document_id`; and a **tenant** keyword index on `organization_id`.
 
 ### LLM provider selection
 
@@ -117,20 +128,24 @@ flowchart TD
     K -- no --> O2["Ollama"]
     K -- yes --> G2["Gemini<br/>retries on 429"]
     G2 -- fails --> O2
+    G2 -- "401/403 or exhausted 429" --> CD["Cooldown: Gemini skipped<br/>(only if Ollama is configured)"]
 ```
 
 The mode comes from `LLM_PROVIDER` in `.env`. Admins and developers can override it for their session from the sidebar.
 
-### Roles, pages and collections
+### Roles, permissions and organizations
 
-> The table shows which pages appear in each role's sidebar. Pages do **not** yet enforce the role on direct URL access (see the backlog in docs/ARCHITECTURE.md).
+Access is enforced on every page (direct URLs included) by `kanun_mitra/services/authz.py`. The session only caches the user: each interaction re-reads the role and active flag from Postgres, and the services check permissions again themselves.
 
-| Role | Legal Assistant | Organization Assistant | Document Ingestion | Rule Generator | LLM selector |
-|---|:-:|:-:|:-:|:-:|:-:|
-| `user` | ✅ | | | | |
-| `employee` | ✅ | ✅ | | | |
-| `admin` | ✅ | ✅ | ✅ → organization collection | ✅ | ✅ |
-| `developer` | ✅ | ✅ | ✅ → legal collection | ✅ | ✅ |
+| Role | Legal Assistant | Organization Assistant | Document Ingestion | Rule Generator | Developer Dashboard | LLM selector |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| `user` | ✅ | | | | | |
+| `employee` | ✅ | ✅ its one organization | | | | |
+| `admin` | ✅ | ✅ organizations it owns | ✅ owned organizations only | ✅ | | ✅ |
+| `developer` | ✅ | ✅ any organization | ✅ legal **or** any organization | ✅ | ✅ | ✅ |
+
+- **Organizations** are created by developers. An **admin can own several organizations**. An **employee belongs to exactly one** (enforced by a partial unique index).
+- All organizations share one Qdrant collection. Every chunk is tagged with `organization_id`, and every organization search is filtered by it. A search on the organization collection without an organization returns nothing.
 
 ---
 
@@ -143,21 +158,27 @@ Kanun-Mitra/
 │   ├── Legal_Assistant.py
 │   ├── Organization_Assistant.py
 │   ├── Document_Ingestion.py
-│   └── Rule_Generator.py
+│   ├── Rule_Generator.py
+│   └── Developer_Dashboard.py
 ├── kanun_mitra/                # Application package
 │   ├── config/                 # settings (env), prompts, industry rules loader
 │   ├── core/resources.py       # cached Qdrant client, embedding and re-rank models
 │   ├── llm/                    # Gemini + Ollama providers, generate() router, retry
 │   ├── retrieval/search.py     # hybrid search, RRF, re-ranking, page filter
 │   ├── rag/                    # qa pipeline, LangGraph graph, rule generator
-│   ├── ingestion/pipeline.py   # PDF → chunks → vectors → Qdrant
-│   ├── auth/                   # JSON-file authentication
-│   └── ui/                     # page scaffold, sidebar, shared chat page
+│   ├── ingestion/pipeline.py   # PDF → chunks → batched vectors → Qdrant (+ registry, delete)
+│   ├── db/                     # SQLAlchemy models, engine, session_scope()
+│   ├── services/               # business logic: users, organizations, authz, documents, chat, rulebooks, audit
+│   ├── auth/                   # bcrypt passwords, Streamlit session adapter
+│   ├── ui/                     # page scaffold + role guard, sidebar, persistent chat page
+│   └── cli.py                  # init-db, create-developer, seed-demo, migrate-qdrant-org
+├── migrations/                 # Alembic migrations (alembic.ini at the root)
 ├── resources/
-│   ├── users.json              # demo users and roles
 │   └── rules/                  # industry and general compliance rules (JSON)
 ├── assets/images/              # UI images
-├── docs/ARCHITECTURE.md        # detailed architecture and module graph
+├── docs/
+│   ├── ARCHITECTURE.md         # architecture, module graph, ER diagram
+│   └── FASTAPI_MIGRATION_PLAN.md  # plan: FastAPI backend + lighter Streamlit UI
 ├── tests/                      # pytest suite (unit, ingestion, app, opt-in e2e)
 ├── .env.example                # all configuration variables
 ├── requirements.txt
@@ -172,6 +193,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module dependency graph
 
 ### 1. Prerequisites
 - Python **3.10+** (3.11 recommended)
+- PostgreSQL **15+** (16 recommended; the schema uses `NULLS NOT DISTINCT`)
 - A Qdrant instance: Docker, Qdrant Cloud, or embedded local mode (`QDRANT_PATH`)
 - A Gemini API key, a local Ollama install, or both
 
@@ -187,20 +209,32 @@ pip install -r requirements.txt
 ```
 The first run downloads the embedding and re-ranking models from Hugging Face.
 
-### 3. Start Qdrant
+### 3. Start Postgres
+```bash
+# macOS (Homebrew)
+brew install postgresql@16 && brew services start postgresql@16
+createdb kanun_mitra
+
+# or Docker
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=kanun_mitra postgres:16
+# then in .env: DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost/kanun_mitra
+#               TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost/postgres
+```
+
+### 4. Start Qdrant
 ```bash
 docker run -p 6333:6333 -v "$(pwd)/qdrant_storage:/qdrant/storage" qdrant/qdrant
 ```
 No Docker? Set `QDRANT_PATH=./qdrant_storage` in `.env` to use Qdrant's embedded local mode. Embedded mode locks its folder to one process, and payload indexes have no effect there, so use it for development only.
 
-### 4. (Optional) Set up Ollama as a local fallback
+### 5. (Optional) Set up Ollama as a local fallback
 ```bash
 ollama pull llama3.1:8b      # example: any general instruction-tuned model works
 ollama serve                 # if not already running
 ```
 Then set `OLLAMA_MODEL` in `.env` to the model you pulled.
 
-### 5. Configure the environment
+### 6. Configure the environment
 ```bash
 cp .env.example .env
 ```
@@ -219,25 +253,52 @@ cp .env.example .env
 | `QDRANT_PATH` | – | Embedded local Qdrant storage (overrides URL) |
 | `COLLECTION_NAME` | `pdf_rag_hybrid_collection` | Legal documents collection |
 | `ORGANIZATION_COLLECTION_NAME` | `organization_collection` | Organization documents collection |
+| `DATABASE_URL` | `postgresql+psycopg://localhost/kanun_mitra` | Postgres (system of record) |
+| `TEST_DATABASE_URL` | `postgresql+psycopg://localhost/postgres` | Server where tests create throwaway databases |
+| `CHAT_HISTORY_TURNS` / `CHAT_HISTORY_CHARS` | `3` / `600` | Recent messages (truncated) fed into prompts |
+| `CHAT_RENDER_LIMIT` | `20` | Messages rendered before "Show earlier messages" |
+| `INGEST_BATCH_SIZE` | `64` | Chunks per embedding/upsert batch |
+| `GEMINI_COOLDOWN_SECONDS` | `600` | Skip Gemini after auth errors (401/403), when Ollama is configured |
+| `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Skip Gemini after exhausted rate-limit retries, when Ollama is configured |
+| `INGEST_STALE_MINUTES` | `30` | A document stuck in `processing` this long (e.g. crashed upload) is marked failed so it can be re-uploaded |
 | `DENSE_MODEL_NAME` | `all-MiniLM-L6-v2` | Dense embedding model (must stay 384-d) |
 | `RERANK_MODEL_NAME` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Re-ranker |
 
-### 6. Run
+### 7. Create the database schema and first accounts
+```bash
+python -m kanun_mitra.cli init-db                          # alembic upgrade head
+python -m kanun_mitra.cli create-developer --username dev  # prompts for a password
+# optional demo data: user1/user1234, admin1/admin123, employee1/employee123, developer/developer123
+python -m kanun_mitra.cli seed-demo
+```
+The developer then manages organizations, users, owners and memberships in the **Developer Dashboard**.
+
+> ⚠️ The demo accounts use well-known passwords. Don't seed them in a real deployment.
+
+#### Upgrading an existing installation
+Organization chunks ingested before multi-tenancy have no `organization_id`, so no organization search can see them. Tag them once with the organization they belong to (safe to re-run):
+```bash
+python -m kanun_mitra.cli migrate-qdrant-org --org default-organization
+```
+
+### 8. Run
 ```bash
 streamlit run app.py
 ```
-Log in with one of the demo accounts in `resources/users.json` (for example `admin1` / `admin123`), ingest PDFs on **Document Ingestion**, then ask questions.
-
-> ⚠️ The demo accounts store passwords in plain text. Replace them before any real deployment.
+Log in, ingest PDFs on **Document Ingestion**, then ask questions.
 
 ---
 
 ## Testing
 
 ```bash
-python -m pytest                 # unit, ingestion (in-memory Qdrant) and app login tests
-RUN_E2E=1 python -m pytest -m e2e -s   # real models + embedded Qdrant + running Ollama
+python -m pytest                       # unit, services/authz (Postgres), ingestion (in-memory Qdrant), Streamlit AppTest
+RUN_E2E=1 python -m pytest -m e2e -s   # real models + in-memory Qdrant + running Ollama + Postgres
 ```
+Database tests create a throwaway `kanun_mitra_test_*` database on `TEST_DATABASE_URL`, apply the Alembic migrations, and drop the database afterwards. They are skipped if Postgres is unreachable.
+
+## Roadmap
+[docs/FASTAPI_MIGRATION_PLAN.md](docs/FASTAPI_MIGRATION_PLAN.md) describes moving the models, Qdrant and LLM work into a FastAPI service with JWT auth, streamed answers and background ingestion, leaving Streamlit as a thin client.
 
 ---
 

@@ -1,8 +1,9 @@
 from kanun_mitra import config
+from kanun_mitra.db.models import AssistantKind
 from kanun_mitra.ui.chat import render_chat_page
 from kanun_mitra.ui.components import init_page
 
-user_info = init_page("Legal Assistant")
+user_info = init_page("Legal Assistant", page=__file__)
 
 # st.set_page_config(page_title="Legal Assistant", layout="wide")
 
@@ -18,4 +19,5 @@ render_chat_page(
     session_key="messages",
     input_placeholder="Ask a legal question...",
     spinner_text="Analyzing legal context...",
+    assistant=AssistantKind.LEGAL,
 )

@@ -17,14 +17,38 @@ from kanun_mitra.retrieval.search import (
 )
 
 
-def generate_refined_query(user_query: str, llm_provider: Optional[str] = None, meta: Optional[Dict] = None) -> List[str]:
+def format_chat_history(chat_history: Optional[list], turns: Optional[int] = None, max_chars: Optional[int] = None) -> str:
+    """Render the last `turns` messages as 'role: content' lines (each truncated), or '' if none."""
+    turns = config.CHAT_HISTORY_TURNS if turns is None else turns
+    max_chars = config.CHAT_HISTORY_CHARS if max_chars is None else max_chars
+    if not chat_history or turns <= 0:
+        return ""
+    lines = []
+    for msg in chat_history[-turns:]:
+        content = " ".join(str(msg.get("content", "")).split())
+        if len(content) > max_chars:
+            content = content[:max_chars].rstrip() + " …"
+        lines.append(f"{msg.get('role', 'user')}: {content}")
+    return "\n".join(lines)
+
+
+def generate_refined_query(
+    user_query: str,
+    llm_provider: Optional[str] = None,
+    meta: Optional[Dict] = None,
+    chat_history: Optional[list] = None,
+) -> List[str]:
     """
     Generates multiple refined queries using the configured LLM provider.
     Returns a list including the original query and generated variations.
 
+    Recent `chat_history` is included so follow-up questions ("what about overtime?")
+    are rewritten into standalone search queries.
     `meta` (optional, out-param) receives {"llm_provider": <provider used>}.
     """
-    prompt = f"{config.QUERY_GEN_PROMPT}\nUser Question: {user_query}"
+    history = format_chat_history(chat_history)
+    history_block = f"\nConversation so far (use it to resolve references in the question):\n{history}\n" if history else ""
+    prompt = f"{config.QUERY_GEN_PROMPT}{history_block}\nUser Question: {user_query}"
 
     try:
         # Provider call (Gemini has retry logic; auto mode may fall back to Ollama)
@@ -57,6 +81,7 @@ def query_qdrant_rag(
     collection_name: str = None,
     llm_provider: Optional[str] = None,
     meta: Optional[Dict] = None,
+    organization_id: Optional[str] = None,
 ):
     """
     Main Orchestrator:
@@ -66,6 +91,7 @@ def query_qdrant_rag(
     4. Re-ranking
     5. Final Generation
 
+    `organization_id` scopes searches on the organization collection (required there).
     `meta` (optional, out-param) receives {"llm_provider": <provider used>}.
     """
     
@@ -87,7 +113,8 @@ def query_qdrant_rag(
     with ThreadPoolExecutor(max_workers=3) as executor:
         future_to_query = {
             executor.submit(
-                perform_hybrid_search, q, client_qdrant, dense_model, sparse_model, page_filter, collection_name
+                perform_hybrid_search, q, client_qdrant, dense_model, sparse_model, page_filter, collection_name,
+                organization_id,
             ): q for q in search_queries
         }
         
@@ -114,10 +141,12 @@ def query_qdrant_rag(
         context_parts.append(f"[Source: {d['legal_act_name']}]: {d['chunk']}")
     
     full_context = "\n\n".join(context_parts)
-    print(f"\n\n\nFULL_CONTEXT:\n{full_context}\n\n\n")
+    logging.debug(f"FULL_CONTEXT:\n{full_context}")
 
     # 6. Final Generation (Gemini retry logic; auto mode may fall back to Ollama)
-    final_prompt = f"CONTEXT:\n{full_context}\n\nUSER QUESTION: {user_query}"
+    history = format_chat_history(chat_history)
+    history_block = f"CONVERSATION HISTORY (for reference only; answer from CONTEXT):\n{history}\n\n" if history else ""
+    final_prompt = f"{history_block}CONTEXT:\n{full_context}\n\nUSER QUESTION: {user_query}"
 
     try:
         response = generate(

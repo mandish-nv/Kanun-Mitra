@@ -15,7 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RESOURCES_DIR = PROJECT_ROOT / "resources"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 RULES_DIR = RESOURCES_DIR / "rules"
-USERS_FILE = RESOURCES_DIR / "users.json"
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -83,3 +82,17 @@ GEN_CONFIG = {
     "top_k": 40,
     "max_output_tokens": 8192, # not used
 }
+
+# ---------------- DATABASE (Postgres) ----------------
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://localhost/kanun_mitra")
+# Server URL used by tests to create/drop throwaway databases (database name is replaced)
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "postgresql+psycopg://localhost/postgres")
+
+# ---------------- APP BEHAVIOUR ----------------
+CHAT_HISTORY_TURNS = _env_int("CHAT_HISTORY_TURNS", 3)      # messages fed back into prompts
+CHAT_HISTORY_CHARS = _env_int("CHAT_HISTORY_CHARS", 600)    # per-message truncation for prompts
+CHAT_RENDER_LIMIT = _env_int("CHAT_RENDER_LIMIT", 20)       # messages rendered before "show earlier"
+INGEST_BATCH_SIZE = _env_int("INGEST_BATCH_SIZE", 64)       # chunks per embedding/upsert batch
+GEMINI_COOLDOWN_SECONDS = _env_int("GEMINI_COOLDOWN_SECONDS", 600)          # after auth/client errors
+GEMINI_RATE_LIMIT_COOLDOWN_SECONDS = _env_int("GEMINI_RATE_LIMIT_COOLDOWN_SECONDS", 60)  # after exhausted 429s
+INGEST_STALE_MINUTES = _env_int("INGEST_STALE_MINUTES", 30)  # 'processing' rows without heartbeat -> failed

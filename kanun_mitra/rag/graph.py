@@ -28,7 +28,12 @@ def refine_query_node(state: dict) -> dict:
     
     # Returns a List[str] containing original + generated queries
     meta: Dict[str, Any] = {}
-    refined_list = qa.generate_refined_query(state["user_query"], llm_provider=state.get("llm_provider"), meta=meta)
+    refined_list = qa.generate_refined_query(
+        state["user_query"],
+        llm_provider=state.get("llm_provider"),
+        meta=meta,
+        chat_history=state.get("chat_history") or [],
+    )
     state["refined_queries"] = refined_list
 
     state["timings"]["refine_query_ms"] = (time.time() - start) * 1000
@@ -51,6 +56,7 @@ def retrieve_docs_node(state: dict) -> dict:
         collection_name=state.get("collection_name"),
         llm_provider=state.get("llm_provider"),
         meta=meta,
+        organization_id=state.get("organization_id"),
     )
 
     state["answer"] = answer
@@ -98,6 +104,7 @@ def run_rag_with_graph(
     chat_history: list,
     collection_name: str = None,
     llm_provider: Optional[str] = None,
+    organization_id: Optional[str] = None,
 ):
     """
     Main entry point called by the chat pages.
@@ -113,6 +120,7 @@ def run_rag_with_graph(
         "timings": {},
         "collection_name": collection_name,
         "llm_provider": llm_provider,
+        "organization_id": str(organization_id) if organization_id else None,
     }
 
     result_state = rag_graph.invoke(state)

@@ -1,23 +1,33 @@
 """
 PDF ingestion: PDF -> Markdown (per page) -> header-aware + recursive chunking ->
-dense + sparse embeddings -> Qdrant upsert with payload indexes.
+batched dense + sparse embeddings -> batched Qdrant upserts.
 
-Admin uploads go to the organization collection; everyone else goes to the legal collection.
+Targets (see services.authz.IngestTarget):
+  * legal         -> COLLECTION_NAME
+  * organization  -> ORGANIZATION_COLLECTION_NAME, every chunk tagged with `organization_id` (tenant)
+Every chunk carries `document_id`, linking it to the Postgres `documents` registry.
+
+No Streamlit imports: progress is reported through an optional callback, results are returned.
 """
 import bisect
+import logging
 import os
 import re
 import uuid
-from typing import Any, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import pymupdf
 import pymupdf4llm
-import streamlit as st
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from qdrant_client import models
 
 from kanun_mitra import config
 from kanun_mitra.core import resources
+from kanun_mitra.db.models import DocumentTarget
+from kanun_mitra.services.authz import IngestTarget
+
+ProgressCallback = Callable[[float, str], None]
 
 
 def extract_filename_from_markdown(md_content: str, fallback_name: str) -> str:
@@ -47,12 +57,14 @@ def _resolve_display_name(pdf_file: Any, index: int, display_names: Optional[Seq
     return getattr(pdf_file, "name", None) or "document.pdf"
 
 
-def _open_pdf(pdf_file: Any):
+def _read_bytes(pdf_file: Any) -> bytes:
     """Accept a file path or a file-like object (e.g. Streamlit UploadedFile)."""
+    if isinstance(pdf_file, (bytes, bytearray)):
+        return bytes(pdf_file)
     if isinstance(pdf_file, (str, os.PathLike)):
-        return os.fspath(pdf_file)
-    data = pdf_file.getvalue() if hasattr(pdf_file, "getvalue") else pdf_file.read()
-    return pymupdf.open(stream=data, filetype="pdf")
+        with open(os.fspath(pdf_file), "rb") as f:
+            return f.read()
+    return pdf_file.getvalue() if hasattr(pdf_file, "getvalue") else pdf_file.read()
 
 
 def pdf_to_markdown_with_pages(pdf_file: Any) -> Tuple[str, List[int], List[int]]:
@@ -61,12 +73,11 @@ def pdf_to_markdown_with_pages(pdf_file: Any) -> Tuple[str, List[int], List[int]
 
     Returns (full_markdown, page_start_offsets, page_numbers), where page numbers are 1-based.
     """
-    source = _open_pdf(pdf_file)
+    doc = pymupdf.open(stream=_read_bytes(pdf_file), filetype="pdf")
     try:
-        page_chunks = pymupdf4llm.to_markdown(source, page_chunks=True)
+        page_chunks = pymupdf4llm.to_markdown(doc, page_chunks=True)
     finally:
-        if isinstance(source, pymupdf.Document):
-            source.close()
+        doc.close()
     parts, starts, numbers = [], [], []
     offset = 0
     for i, page in enumerate(page_chunks):
@@ -136,110 +147,269 @@ def _get_last_offsets(client, collection_name: str) -> Tuple[int, int]:
     return payload.get("global_chunk_id", 0) + 1, payload.get("file_chunk_id", 0) + 1
 
 
+# -------------------- collection setup --------------------
+
+def target_collection(target: IngestTarget) -> str:
+    return config.ORGANIZATION_COLLECTION_NAME if target.kind == DocumentTarget.ORGANIZATION else config.COLLECTION_NAME
+
+
+def ensure_collection(client, collection_name: str) -> None:
+    """Create the hybrid collection if missing and make sure all payload indexes exist."""
+    if not client.collection_exists(collection_name=collection_name):
+        client.create_collection(
+            collection_name=collection_name,
+            vectors_config={config.DENSE_VECTOR_NAME: models.VectorParams(size=config.VECTOR_SIZE, distance=models.Distance.COSINE)},
+            sparse_vectors_config={config.SPARSE_VECTOR_NAME: models.SparseVectorParams(index=models.SparseIndexParams(on_disk=False))}
+        )
+    ensure_payload_indexes(client, collection_name)
+
+
+def ensure_payload_indexes(client, collection_name: str) -> None:
+    """Idempotently create integer indexes + keyword indexes (organization_id is a tenant index)."""
+    existing = set((client.get_collection(collection_name=collection_name).payload_schema or {}).keys())
+    wanted: dict[str, Any] = {
+        "file_chunk_id": models.PayloadSchemaType.INTEGER,
+        "global_chunk_id": models.PayloadSchemaType.INTEGER,
+        "page_number": models.PayloadSchemaType.INTEGER,
+        "document_id": models.PayloadSchemaType.KEYWORD,
+    }
+    if collection_name == config.ORGANIZATION_COLLECTION_NAME:
+        wanted["organization_id"] = models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD, is_tenant=True)
+    for field, schema in wanted.items():
+        if field not in existing:
+            client.create_payload_index(collection_name, field, field_schema=schema)
+
+
+# -------------------- chunking --------------------
+
+@dataclass
+class Chunk:
+    content: str
+    page_number: int
+    legal_act_name: str
+
+
+def chunk_pdf(pdf_file: Any) -> Tuple[List[Chunk], int]:
+    """Split a PDF into header-aware chunks, each mapped to the 1-based page it starts on."""
+    md_content, page_starts, page_numbers = pdf_to_markdown_with_pages(pdf_file)
+    md_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=[("#", "legal_act_name"), ("##", "section_name")])
+    md_header_splits = md_splitter.split_text(md_content)
+
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=60)
+    docs = text_splitter.split_documents(md_header_splits)
+
+    chunks, cursor = [], 0
+    for doc in docs:
+        pos = locate_chunk(md_content, doc.page_content, cursor)
+        if pos >= 0:
+            cursor = pos + 1
+        chunks.append(Chunk(
+            content=doc.page_content,
+            page_number=page_for_offset(page_starts, page_numbers, pos),
+            legal_act_name=doc.metadata.get("legal_act_name", "General Document"),
+        ))
+    return chunks, len(page_numbers)
+
+
 # -------------------- main entry --------------------
 
-def ingest_documents_to_qdrant(pdf_files, user_role="user", display_names: Optional[Sequence[str]] = None):
-    """
-    Ingest one or more PDFs (paths or file-like objects) into Qdrant.
+@dataclass
+class IngestResult:
+    filename: str
+    status: str                      # "ingested" | "duplicate" | "failed"
+    document_id: Optional[str] = None
+    pages: int = 0
+    chunks: int = 0
+    error: Optional[str] = None
 
-    `display_names` optionally overrides the stored `source_file` per file (e.g. when
-    passing temp-file paths).
-    """
-    # 1. Determine Collection Name based on Role
-    if user_role == "admin":
-        target_collection = config.ORGANIZATION_COLLECTION_NAME
-    else:
-        target_collection = config.COLLECTION_NAME
 
-    # 2. Setup Resources
+def _upsert_chunks(client, collection, dense_model, sparse_model, chunks: List[Chunk], *, base_payload: dict,
+                   global_chunk_id: int, first_file_chunk_id: int, batch_size: int,
+                   on_batch: Optional[Callable[[], None]] = None) -> int:
+    """Embed + upsert in batches. Returns the next file_chunk_id. `on_batch` runs after each upsert."""
+    offset = first_file_chunk_id
+    for start in range(0, len(chunks), batch_size):
+        batch = chunks[start:start + batch_size]
+        texts = [c.content for c in batch]
+        dense_vectors = dense_model.embed_documents(texts)
+        sparse_vectors = list(sparse_model.embed(texts, batch_size=batch_size))
+        points = []
+        for c, dense, sparse in zip(batch, dense_vectors, sparse_vectors):
+            points.append(models.PointStruct(
+                id=str(uuid.uuid4()),
+                vector={
+                    config.DENSE_VECTOR_NAME: dense,
+                    config.SPARSE_VECTOR_NAME: sparse.as_object(),
+                },
+                payload={
+                    **base_payload,
+                    "global_chunk_id": global_chunk_id,  # Document Index (Per PDF)
+                    "file_chunk_id": offset,             # Sequence Index (Continuous)
+                    "chunk": c.content,
+                    "page_number": c.page_number,
+                    "legal_act_name": c.legal_act_name,
+                },
+            ))
+            offset += 1
+        client.upsert(collection_name=collection, points=points, wait=True)
+        if on_batch:
+            on_batch()
+    return offset
+
+
+def ingest_documents_to_qdrant(
+    pdf_files,
+    target: IngestTarget,
+    *,
+    actor: Optional[dict] = None,
+    display_names: Optional[Sequence[str]] = None,
+    use_registry: bool = True,
+    on_progress: Optional[ProgressCallback] = None,
+) -> List[IngestResult]:
+    """
+    Ingest one or more PDFs (paths, bytes or file-like objects) into the target collection.
+
+    actor:        session user {"id", "role"}; when given, permission is checked with services.authz
+    use_registry: record each file in the Postgres `documents` registry (dedupe by SHA-256)
+    """
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import authz
+    from kanun_mitra.services import documents as doc_svc
+    from kanun_mitra.services.errors import Conflict, PermissionDenied
+
     if not pdf_files:
-        st.warning("No files provided.")
-        return
+        return []
     if not isinstance(pdf_files, list):
         pdf_files = [pdf_files]
+
+    uploaded_by = uuid.UUID(actor["id"]) if actor and actor.get("id") else None
+    if actor is not None:
+        with session_scope() as session:
+            if not authz.can_ingest(session, uploaded_by, actor.get("role", ""), target):
+                raise PermissionDenied("You are not allowed to ingest into this target.")
 
     dense_model = resources.get_dense_model()
     sparse_model = resources.get_sparse_model()
     client = resources.get_qdrant_client()
-
     if not dense_model or not sparse_model or not client:
-        st.error("Resources not loaded. Ingestion cannot proceed.")
-        return
+        raise RuntimeError("Resources not loaded (embedding models or Qdrant). Ingestion cannot proceed.")
 
-    # 3. Initialization using the "Scroll" technique
-    offset = 0          # file_chunk_id (continuous across all files)
-    product_offset = 0  # global_chunk_id (one per PDF)
+    collection = target_collection(target)
+    ensure_collection(client, collection)
+    product_offset, offset = _get_last_offsets(client, collection)
 
-    try:
-        if not client.collection_exists(collection_name=target_collection):
-            client.create_collection(
-                collection_name=target_collection,
-                vectors_config={config.DENSE_VECTOR_NAME: models.VectorParams(size=config.VECTOR_SIZE, distance=models.Distance.COSINE)},
-                sparse_vectors_config={config.SPARSE_VECTOR_NAME: models.SparseVectorParams(index=models.SparseIndexParams(on_disk=False))}
-            )
-            client.create_payload_index(target_collection, "file_chunk_id", models.PayloadSchemaType.INTEGER)
-            client.create_payload_index(target_collection, "global_chunk_id", models.PayloadSchemaType.INTEGER)
-            client.create_payload_index(target_collection, "page_number", models.PayloadSchemaType.INTEGER)
-
-        product_offset, offset = _get_last_offsets(client, target_collection)
-    except Exception as e:
-        st.error(f"Error initializing offsets for {target_collection}: {e}")
-        return
-
-    load_progress = st.progress(0)
-    
-    for i, pdffile_obj in enumerate(pdf_files):
-        actual_filename = _resolve_display_name(pdffile_obj, i, display_names)
+    results: List[IngestResult] = []
+    total = len(pdf_files)
+    for i, pdf_file in enumerate(pdf_files):
+        filename = _resolve_display_name(pdf_file, i, display_names)
+        if on_progress:
+            on_progress(i / total, f"Processing {filename} ({i + 1}/{total})")
+        document_id: Optional[uuid.UUID] = None
+        vectors_written = False
         try:
-            md_content, page_starts, page_numbers = pdf_to_markdown_with_pages(pdffile_obj)
-            # actual_filename = extract_filename_from_markdown(
-            # md_content=md_content,
-            # fallback_name=pdffile_obj.name
-            # )
-            md_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=[("#", "legal_act_name"), ("##", "section_name")])
-            md_header_splits = md_splitter.split_text(md_content)
-            
-            text_splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=60)
-            chunks = text_splitter.split_documents(md_header_splits)
+            data = _read_bytes(pdf_file)
+            if use_registry:
+                with session_scope() as session:
+                    document_id = doc_svc.register_document(
+                        session,
+                        filename=filename,
+                        content_sha256=doc_svc.sha256_bytes(data),
+                        target=target.kind,
+                        organization_id=target.organization_id,
+                        collection_name=collection,
+                        uploaded_by=uploaded_by,
+                    )
+            else:
+                document_id = uuid.uuid4()
 
-            # Inner loop: Each chunk
-            cursor = 0
-            for doc in chunks:
-                content = doc.page_content
-                pos = locate_chunk(md_content, content, cursor)
-                if pos >= 0:
-                    cursor = pos + 1
-                page_num = page_for_offset(page_starts, page_numbers, pos)
-                
-                client.upsert(
-                    collection_name=target_collection,
-                    points=[
-                        models.PointStruct(
-                            id=str(uuid.uuid4()), 
-                            vector={
-                                config.DENSE_VECTOR_NAME: dense_model.embed_query(content),
-                                config.SPARSE_VECTOR_NAME: list(sparse_model.embed([content]))[0].as_object()
-                            },
-                            payload={
-                                "global_chunk_id": product_offset, # Document Index (Per PDF)
-                                "file_chunk_id": offset,          # Sequence Index (Continuous)
-                                "chunk": content,
-                                "page_number": page_num,
-                                "source_file": actual_filename,
-                                "legal_act_name": doc.metadata.get("legal_act_name", "General Document"),
-                            }
-                        )
-                    ]
-                )
-                offset += 1 
-            
+            chunks, page_count = chunk_pdf(data)
+            base_payload = {"source_file": filename, "document_id": str(document_id)}
+            if target.organization_id:
+                base_payload["organization_id"] = str(target.organization_id)
+
+            def _heartbeat(doc_id=document_id):
+                # Keeps the row from being expired as stale; aborts if it was deleted meanwhile.
+                if use_registry:
+                    with session_scope() as session:
+                        if not doc_svc.heartbeat(session, doc_id):
+                            raise IngestAborted("Document was deleted or expired during ingestion.")
+
+            vectors_written = True
+            offset = _upsert_chunks(
+                client, collection, dense_model, sparse_model, chunks,
+                base_payload=base_payload, global_chunk_id=product_offset,
+                first_file_chunk_id=offset, batch_size=max(1, config.INGEST_BATCH_SIZE),
+                on_batch=_heartbeat,
+            )
             product_offset += 1
-            load_progress.progress((i + 1) / len(pdf_files))
 
+            if use_registry:
+                with session_scope() as session:
+                    ready = doc_svc.mark_ready(session, document_id, page_count=page_count, chunk_count=len(chunks))
+                if not ready:
+                    raise IngestAborted("Document was deleted or expired during ingestion.")
+            results.append(IngestResult(filename, "ingested", str(document_id), page_count, len(chunks)))
+
+        except Conflict as e:
+            results.append(IngestResult(filename, "duplicate", error=str(e)))
         except Exception as e:
-            st.error(f"Error on {actual_filename}: {e}")
+            logging.exception(f"Ingestion failed for {filename}")
+            if vectors_written and document_id is not None:
+                # Never leave partial (searchable) chunks behind.
+                try:
+                    delete_document_vectors(client, collection, str(document_id))
+                except Exception:
+                    logging.exception("Could not remove partial vectors")
+            if use_registry and document_id is not None:
+                try:
+                    with session_scope() as session:
+                        doc_svc.mark_failed(session, document_id, f"{type(e).__name__}: {e}")
+                except Exception:
+                    logging.exception("Could not mark document as failed")
+            results.append(IngestResult(filename, "failed", str(document_id) if document_id else None, error=str(e)))
 
-    st.success(f"Ingested into **{target_collection}**. Final Global ID: {product_offset}, Final Chunk ID: {offset}")
+    if on_progress:
+        on_progress(1.0, f"Done: {collection}")
+    return results
+
+
+class IngestAborted(RuntimeError):
+    """The document row left 'processing' (deleted/expired) while its vectors were being written."""
+
+
+def delete_document_vectors(client, collection_name: str, document_id: str) -> None:
+    """Remove every chunk of a document from Qdrant."""
+    client.delete(
+        collection_name=collection_name,
+        points_selector=models.FilterSelector(filter=models.Filter(must=[
+            models.FieldCondition(key="document_id", match=models.MatchValue(value=str(document_id)))
+        ])),
+        wait=True,
+    )
+
+
+def delete_document(document_id: uuid.UUID, *, actor_id: Optional[uuid.UUID] = None) -> None:
+    """Delete a document's vectors from Qdrant, then mark it deleted in the registry."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    from kanun_mitra.services.guards import require_manager
+
+    with session_scope() as session:
+        require_manager(session, actor_id)
+        doc = doc_svc.get_document(session, document_id)
+    client = resources.get_qdrant_client()
+    if client is None:
+        raise RuntimeError("Qdrant is not available.")
+    exists = client.collection_exists(collection_name=doc.collection_name)
+    if exists:
+        delete_document_vectors(client, doc.collection_name, str(document_id))
+    with session_scope() as session:
+        doc_svc.mark_deleted(session, document_id, actor_id=actor_id)
+    if exists:
+        # An in-flight ingestion may have upserted a batch between the two steps; once the row is
+        # 'deleted' it aborts at its next heartbeat, so this second (idempotent) pass is final.
+        delete_document_vectors(client, doc.collection_name, str(document_id))
 
 
 # ---------------------------------------------------------------------------
