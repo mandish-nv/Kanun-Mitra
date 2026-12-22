@@ -42,7 +42,7 @@ def current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = De
     try:
         user_id = decode_access_token(token)
     except InvalidToken:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token.", headers=_UNAUTHORIZED)
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token.", headers=_UNAUTHORIZED) from None
     user = db.get(User, user_id)
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account is inactive.", headers=_UNAUTHORIZED)

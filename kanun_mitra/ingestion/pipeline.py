@@ -235,7 +235,7 @@ def _upsert_chunks(client, collection, dense_model, sparse_model, chunks: List[C
         dense_vectors = dense_model.embed_documents(texts)
         sparse_vectors = list(sparse_model.embed(texts, batch_size=batch_size))
         points = []
-        for c, dense, sparse in zip(batch, dense_vectors, sparse_vectors):
+        for c, dense, sparse in zip(batch, dense_vectors, sparse_vectors, strict=True):  # a short embedder result must fail, not drop chunks
             points.append(models.PointStruct(
                 id=str(uuid.uuid4()),
                 vector={

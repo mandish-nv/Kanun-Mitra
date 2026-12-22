@@ -168,7 +168,7 @@ def test_cooldown_ignored_without_ollama_fallback(monkeypatch):
     monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
     gemini.reset_breaker()
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(errors.ClientError):
             client.generate("q1")
         assert gemini.in_cooldown()
         assert client.generate("q2").text == "recovered"  # still tried Gemini

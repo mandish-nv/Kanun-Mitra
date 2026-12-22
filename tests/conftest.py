@@ -11,10 +11,10 @@ def make_pdf(tmp_path):
 
     def _make(pages, name="sample.pdf"):
         doc = pymupdf.open()
-        for text in pages:
+        for page_text in pages:
             page = doc.new_page()
             y = 60
-            for line in text.split("\n"):
+            for line in page_text.split("\n"):
                 if line.startswith("# "):
                     page.insert_text((72, y), line[2:], fontsize=22)
                     y += 40

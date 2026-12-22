@@ -60,7 +60,7 @@ async def upload(
     try:
         ingest_target = authz.IngestTarget(DocumentTarget(target), organization_id)
     except ValueError as e:
-        raise HTTPException(422, str(e))
+        raise HTTPException(422, str(e)) from None
 
     def _allowed() -> bool:
         with session_scope() as session:
