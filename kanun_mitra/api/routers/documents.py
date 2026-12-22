@@ -44,7 +44,7 @@ async def _read_limited(upload: UploadFile, limit: int) -> bytes:
     while chunk := await upload.read(_READ_CHUNK):
         data += chunk
         if len(data) > limit:
-            raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            raise HTTPException(413,
                                 f"'{upload.filename}' is larger than {settings.MAX_UPLOAD_MB} MB.")
     return bytes(data)
 
@@ -60,7 +60,7 @@ async def upload(
     try:
         ingest_target = authz.IngestTarget(DocumentTarget(target), organization_id)
     except ValueError as e:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
+        raise HTTPException(422, str(e))
 
     def _allowed() -> bool:
         with session_scope() as session:

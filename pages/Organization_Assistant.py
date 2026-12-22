@@ -1,7 +1,5 @@
 import streamlit as st
 
-from kanun_mitra import config
-from kanun_mitra.db.models import AssistantKind
 from kanun_mitra.ui.chat import render_chat_page
 from kanun_mitra.ui.components import init_page, queryable_orgs
 
@@ -31,10 +29,9 @@ render_chat_page(
     user_info,
     title=f"💬 Organization Assistant Chat · {org['name']}",
     info="Ask questions based on the ingested organization documents.",
-    collection_name=config.ORGANIZATION_COLLECTION_NAME,
     session_key="organization_messages",
     input_placeholder="Ask an organization's question...",
     spinner_text="Analyzing context...",
-    assistant=AssistantKind.ORGANIZATION,
+    assistant="organization",
     organization_id=org["id"],
 )

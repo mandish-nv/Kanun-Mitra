@@ -32,6 +32,7 @@ class PageOut(BaseModel):
 class MeOut(UserOut):
     pages: list[PageOut]
     can_select_llm: bool
+    page_allowed: Optional[bool] = None
 
 
 class OrgOut(BaseModel):

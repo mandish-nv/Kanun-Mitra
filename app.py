@@ -3,7 +3,7 @@ import time
 
 import streamlit as st
 
-from kanun_mitra.auth import Authentication
+from kanun_mitra.ui.auth import Authentication
 from kanun_mitra.config.settings import ASSETS_DIR
 
 # Global Page Config for the Login Screen

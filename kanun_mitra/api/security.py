@@ -11,11 +11,21 @@ from kanun_mitra.config import settings
 
 ALGORITHM = "HS256"
 _ephemeral_secret: str | None = None
+_warned_short = False
+
+
+def _warn_short() -> None:
+    global _warned_short
+    _warned_short = True
+    logging.warning("JWT_SECRET is shorter than 32 bytes; use a long random value "
+                    "(e.g. `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`).")
 
 
 def _secret() -> str:
     global _ephemeral_secret
     if settings.JWT_SECRET:
+        if len(settings.JWT_SECRET.encode()) < 32 and not _warned_short:
+            _warn_short()
         return settings.JWT_SECRET
     if _ephemeral_secret is None:
         _ephemeral_secret = secrets.token_urlsafe(48)

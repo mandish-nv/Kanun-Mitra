@@ -21,7 +21,7 @@ _rule_users = require_roles("admin", "developer")
 @router.post("", response_model=schemas.RuleBookOut)
 def generate(body: schemas.RuleBookIn, user: CurrentUser = Depends(_rule_users)):
     if body.industry not in INDUSTRY_MANDATORY_RULES:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown industry.")
+        raise HTTPException(422, "Unknown industry.")
     if body.organization_id is not None:
         with session_scope() as session:  # check before the (expensive) generation
             if not authz.can_query_org(session, user.id, user.role, body.organization_id):

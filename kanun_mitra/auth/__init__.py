@@ -1,2 +1,1 @@
-"""Authentication and session helpers."""
-from kanun_mitra.auth.authentication import Authentication  # noqa: F401
+"""Server-side credential helpers (bcrypt). The Streamlit login lives in kanun_mitra.ui.auth."""

@@ -1,16 +1,11 @@
-import logging
-import uuid
+from datetime import datetime
 
 import streamlit as st
 
-from kanun_mitra import config
-from kanun_mitra.db import session_scope
-from kanun_mitra.rag.rule_generator import generate_compliant_rules
-from kanun_mitra.services import rulebooks as rulebook_svc
-from kanun_mitra.ui.components import get_llm_provider_override, init_page, queryable_orgs
+from kanun_mitra.ui import api_client
+from kanun_mitra.ui.components import api_call, get_llm_provider_override, init_page, queryable_orgs
 
 user_info = init_page("Rule Generator", page=__file__)
-user_id = uuid.UUID(user_info["id"])
 
 # st.set_page_config(page_title="Rule Generator", layout="wide")
 
@@ -34,7 +29,9 @@ if "generated_rules" not in st.session_state:
 
 # Using a single column layout or a container to ensure tabs appear below the button
 st.header("Parameters")
-industry = st.selectbox("Industry", options=list(config.INDUSTRY_MANDATORY_RULES.keys()))
+if "_industries" not in st.session_state:
+    st.session_state["_industries"] = api_call(api_client.get, "/meta/industries")
+industry = st.selectbox("Industry", options=st.session_state["_industries"])
 custom_input = st.text_area("Specific Requirements", placeholder="e.g. Remote work policy for devs", height=200)
 
 # Optional: file the rule book under an organization (admin: owned orgs; developer: all)
@@ -47,36 +44,25 @@ org_choice = st.selectbox(
 
 generate_btn = st.button("Generate Rule Book", type="primary", use_container_width=True)
 
-# 1. Logic for generation
+# 1. Logic for generation (the API retrieves laws, drafts the rule book, audits it and saves it)
 if generate_btn:
     if not custom_input:
         st.error("Please enter requirements.")
     else:
         with st.spinner("Generating compliant rules..."):
-            gen_meta = {}
-            rules, audit, sources = generate_compliant_rules(
-                industry, custom_input, llm_provider=get_llm_provider_override(user_info), meta=gen_meta
-            )
-            # Save successful generations to the user's rule-book history
-            if sources and not rules.startswith("Error generating rules"):
-                try:
-                    with session_scope() as session:
-                        rulebook_svc.save_rule_book(
-                            session, user_id=user_id, industry=industry, requirements=custom_input,
-                            rules_md=rules, audit_md=audit,
-                            sources=[{"page_number": s.get("page_number"), "chunk": s.get("chunk"),
-                                      "legal_act_name": s.get("legal_act_name")} for s in sources],
-                            organization_id=uuid.UUID(org_choice) if org_choice else None,
-                            llm_provider=gen_meta.get("llm_provider"),
-                        )
-                except Exception as e:
-                    logging.error(f"Could not save rule book: {e}")
-                    st.toast("⚠️ The rule book could not be saved to your history.")
+            book = api_call(api_client.post, "/rulebooks", {
+                "industry": industry,
+                "requirements": custom_input,
+                "organization_id": org_choice,
+                "llm_provider": get_llm_provider_override(user_info),
+            })
+            if not book["saved"]:
+                st.toast("⚠️ This result was not saved to your history (no laws found or generation failed).")
             # Store results in session state to prevent loss on rerun
             st.session_state.generated_rules = {
-                "rules": rules,
-                "audit": audit,
-                "sources": sources
+                "rules": book["rules"],
+                "audit": book["audit"],
+                "sources": book["sources"]
             }
 
 st.divider()
@@ -109,20 +95,21 @@ if st.session_state.generated_rules:
 st.divider()
 st.subheader("🗂️ My rule books")
 try:
-    with session_scope() as session:
-        books = rulebook_svc.list_rule_books(session, user_id, limit=20)
-except Exception as e:
-    logging.error(f"Could not load rule books: {e}")
+    books = api_client.get("/rulebooks")
+except api_client.SessionExpired:
+    books = api_call(api_client.get, "/rulebooks")  # ends the session cleanly
+except api_client.ApiError:
     books = []
     st.caption("Rule-book history is unavailable right now.")
 
 if not books:
     st.caption("No saved rule books yet.")
 for book in books:
-    label = f"{book.created_at:%Y-%m-%d %H:%M} · {book.industry}" + (f" · {book.organization_name}" if book.organization_name else "")
+    created = datetime.fromisoformat(str(book["created_at"]))
+    label = f"{created:%Y-%m-%d %H:%M} · {book['industry']}" + (f" · {book['organization_name']}" if book["organization_name"] else "")
     cols = st.columns([4, 1])
-    cols[0].markdown(f"**{label}**  \n{book.requirements[:120]}")
-    if cols[1].button("Open", key=f"open_book_{book.id}"):
-        with session_scope() as session:
-            st.session_state.generated_rules = rulebook_svc.get_rule_book(session, book.id, user_id)
+    cols[0].markdown(f"**{label}**  \n{book['requirements'][:120]}")
+    if cols[1].button("Open", key=f"open_book_{book['id']}"):
+        full = api_call(api_client.get, f"/rulebooks/{book['id']}")
+        st.session_state.generated_rules = {"rules": full["rules"], "audit": full["audit"], "sources": full["sources"]}
         st.rerun()
