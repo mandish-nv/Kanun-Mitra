@@ -9,6 +9,7 @@ The cooldown only matters when there is somewhere else to go: the router asks
 `is_available(respect_cooldown=<Ollama configured?>)`, so without an Ollama fallback Gemini
 keeps being tried rather than failing every user's request for the whole cooldown.
 """
+import itertools
 import logging
 import time
 from typing import Iterator, Optional
@@ -131,11 +132,14 @@ def generate_stream(
     )
 
     def _open():
-        return client.models.generate_content_stream(model=settings.LLM_MODEL, contents=prompt, config=config)
+        # generate_content_stream is lazy: the request (and a 429) only happens on the first next(),
+        # so pull the first chunk inside the retry wrapper.
+        stream = iter(client.models.generate_content_stream(model=settings.LLM_MODEL, contents=prompt, config=config))
+        return next(stream, None), stream
 
     try:
-        stream = _execute_with_retry(_open)
-        for chunk in stream:
+        first, rest = _execute_with_retry(_open)
+        for chunk in itertools.chain([] if first is None else [first], rest):
             text = getattr(chunk, "text", None)
             if text:
                 yield text

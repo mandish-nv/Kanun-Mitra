@@ -38,16 +38,20 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def expire_stale_processing(session: Session, minutes: Optional[int] = None) -> int:
-    """Mark 'processing' rows without a heartbeat for `minutes` as failed (e.g. the process crashed)."""
+def expire_stale_processing(session: Session, minutes: Optional[int] = None) -> list[tuple[uuid.UUID, str]]:
+    """Mark 'processing' rows without a heartbeat for `minutes` as failed (e.g. the process crashed).
+
+    Live jobs heartbeat every INGEST_KEEPALIVE_SECONDS, also while queued. Returns the expired
+    (document_id, collection_name) pairs: the caller must delete their partial vectors."""
     minutes = settings.INGEST_STALE_MINUTES if minutes is None else minutes
     cutoff = func.now() - timedelta(minutes=minutes)
     result = session.execute(
         update(Document)
         .where(Document.status == DocumentStatus.PROCESSING, Document.updated_at < cutoff)
         .values(status=DocumentStatus.FAILED, error=f"Interrupted: no progress for {minutes} minutes.")
+        .returning(Document.id, Document.collection_name)
     )
-    return result.rowcount or 0
+    return [(row.id, row.collection_name) for row in result]
 
 
 def find_active_duplicate(

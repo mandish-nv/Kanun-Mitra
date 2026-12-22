@@ -12,6 +12,7 @@ from kanun_mitra.ui import api_client
 from kanun_mitra.ui.components import end_session, get_llm_provider_override
 
 EARLIER_MESSAGES_LIMIT = 200  # "Show earlier" loads at most this many messages
+MAX_QUESTION_CHARS = 4000  # matches the API's AskIn limit
 
 _HIDE_FIRST_NAV_ITEM_CSS = """
     <style>
@@ -93,7 +94,7 @@ def render_chat_page(
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
-    if user_query := st.chat_input(input_placeholder):
+    if user_query := st.chat_input(input_placeholder, max_chars=MAX_QUESTION_CHARS):
         messages.append({"role": "user", "content": user_query})
         with st.chat_message("user"):
             st.markdown(user_query)

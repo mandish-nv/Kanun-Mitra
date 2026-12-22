@@ -47,12 +47,12 @@ def generate(body: schemas.RuleBookIn, user: CurrentUser = Depends(_rule_users))
 
 
 @router.get("", response_model=list[schemas.RuleBookSummaryOut])
-def list_books(user: CurrentUser = Depends(_rule_users), db: Session = Depends(get_db)):
+def list_books(user: CurrentUser = Depends(_rule_users), db: Session = Depends(get_db, scope="function")):
     return [schemas.RuleBookSummaryOut(**asdict(b)) for b in rulebook_svc.list_rule_books(db, user.id, limit=50)]
 
 
 @router.get("/{book_id}", response_model=schemas.RuleBookOut)
-def get_book(book_id: uuid.UUID, user: CurrentUser = Depends(_rule_users), db: Session = Depends(get_db)):
+def get_book(book_id: uuid.UUID, user: CurrentUser = Depends(_rule_users), db: Session = Depends(get_db, scope="function")):
     book = rulebook_svc.get_rule_book(db, book_id, user.id)  # NotFound for other users' books
     return schemas.RuleBookOut(id=book_id, industry=book["industry"], rules=book["rules"], audit=book["audit"],
                                sources=book["sources"], saved=True, created_at=book["created_at"])

@@ -21,7 +21,7 @@ def me(
     page: Optional[str] = Query(None, max_length=200, description="Page the client is about to render, e.g. "
                                 "'pages/Rule_Generator.py': reports `page_allowed` and audits denials"),
     user: CurrentUser = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     page_allowed = None
     if page is not None:
@@ -37,11 +37,11 @@ def me(
 
 
 @router.get("/orgs", response_model=list[schemas.OrgOut])
-def my_orgs(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
+def my_orgs(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db, scope="function")):
     return [_org(o) for o in authz.queryable_orgs(db, user.id, user.role)]
 
 
 @router.get("/ingest-targets", response_model=schemas.IngestTargetsOut)
-def my_ingest_targets(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
+def my_ingest_targets(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db, scope="function")):
     legal, orgs = authz.ingest_targets(db, user.id, user.role)
     return schemas.IngestTargetsOut(legal=legal, organizations=[_org(o) for o in orgs])

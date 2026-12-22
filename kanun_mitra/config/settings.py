@@ -95,7 +95,8 @@ CHAT_RENDER_LIMIT = _env_int("CHAT_RENDER_LIMIT", 20)       # messages rendered 
 INGEST_BATCH_SIZE = _env_int("INGEST_BATCH_SIZE", 64)       # chunks per embedding/upsert batch
 GEMINI_COOLDOWN_SECONDS = _env_int("GEMINI_COOLDOWN_SECONDS", 600)          # after auth/client errors
 GEMINI_RATE_LIMIT_COOLDOWN_SECONDS = _env_int("GEMINI_RATE_LIMIT_COOLDOWN_SECONDS", 60)  # after exhausted 429s
-INGEST_STALE_MINUTES = _env_int("INGEST_STALE_MINUTES", 30)  # 'processing' rows without heartbeat -> failed
+INGEST_STALE_MINUTES = _env_int("INGEST_STALE_MINUTES", 10)  # 'processing' rows without heartbeat -> failed
+INGEST_KEEPALIVE_SECONDS = _env_int("INGEST_KEEPALIVE_SECONDS", 60)  # live jobs (queued or running) heartbeat this often
 
 # ---------------- API (FastAPI backend) ----------------
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")  # used by the Streamlit UI

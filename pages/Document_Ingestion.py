@@ -1,7 +1,7 @@
 import streamlit as st
 
 from kanun_mitra.ui import api_client
-from kanun_mitra.ui.components import api_call, init_page
+from kanun_mitra.ui.components import api_call, end_session, init_page
 
 user_info = init_page("Document Ingestion", page=__file__)
 
@@ -75,6 +75,8 @@ def _render_jobs():
     for doc_id in jobs[:20]:
         try:
             d = api_client.get(f"/documents/{doc_id}")
+        except api_client.SessionExpired:
+            end_session()
         except api_client.ApiError as e:
             st.caption(f"{doc_id}: {e.detail}")
             continue

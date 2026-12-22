@@ -251,3 +251,33 @@ def test_gemini_stream_trips_breaker_on_auth_error(monkeypatch):
         assert gemini.in_cooldown()
     finally:
         gemini.reset_breaker()
+
+
+def test_gemini_stream_retries_a_429_on_the_first_chunk(monkeypatch):
+    """generate_content_stream is lazy: the 429 surfaces on the first next(), which must be retried."""
+    from types import SimpleNamespace
+
+    from kanun_mitra.llm import gemini, retry
+
+    attempts = []
+
+    def opener(**kw):
+        attempts.append(1)
+        first_try = len(attempts) == 1
+
+        def gen():
+            if first_try:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            yield SimpleNamespace(text="hello")
+            yield SimpleNamespace(text=" world")
+
+        return gen()
+
+    monkeypatch.setattr(retry.time, "sleep", lambda s: None)
+    monkeypatch.setattr(gemini, "get_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content_stream=opener)))
+    gemini.reset_breaker()
+    try:
+        assert "".join(gemini.generate_stream("x")) == "hello world"
+        assert len(attempts) == 2 and not gemini.in_cooldown()
+    finally:
+        gemini.reset_breaker()

@@ -24,7 +24,13 @@ def ready():
     except Exception:
         checks["postgres"] = False
     loaded = resources.status()
-    checks["qdrant"] = loaded["qdrant"]
+    checks["qdrant"] = False
+    if loaded["qdrant"]:
+        try:
+            resources.get_qdrant_client().get_collections()  # a constructed client is not a reachable server
+            checks["qdrant"] = True
+        except Exception:
+            pass
     checks["models"] = all(loaded[k] for k in ("dense", "sparse", "rerank"))
     ok = all(checks.values())
     return JSONResponse(status_code=200 if ok else 503, content={"ready": ok, "checks": checks})

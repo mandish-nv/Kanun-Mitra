@@ -92,6 +92,19 @@ def answer_events(
         finished = True
         yield "done", {"message_id": message_id, "timings": timings, "llm_provider": provider,
                        "refined_queries": refined}
+    except Exception:
+        # The 200 + headers are already sent: report the failure in-band instead of cutting the stream.
+        logging.exception("Answer stream failed")
+        note = "Sorry, something went wrong while answering. Please try again."
+        answer_parts.append(("\n\n" if answer_parts else "") + note)
+        yield "error", {"detail": "The answer could not be completed."}
+        yield "token", answer_parts[-1]
+        timings["total_ms"] = (time.time() - started) * 1000
+        message_id = _save(chat_id, user_id, "".join(answer_parts), serializable_sources(docs), refined,
+                           {**timings, "failed": True}, provider)
+        finished = True
+        yield "done", {"message_id": message_id, "timings": timings, "llm_provider": provider,
+                       "refined_queries": refined}
     finally:
         if not finished and answer_parts:
             # client went away (or an unexpected error): keep the partial answer in the history

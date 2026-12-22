@@ -18,7 +18,13 @@ LLM_SELECTOR_ROLES = {"admin", "developer"}
 
 
 def get_db() -> Iterator[Session]:
-    """One transaction per request: commit on success, roll back on any exception."""
+    """One transaction per handler: commit on success, roll back on any exception.
+
+    Always use it as `Depends(get_db, scope="function")`: the session then closes (and commits) when
+    the handler returns, BEFORE the response is sent. With the default scope FastAPI keeps it open
+    until the response (including a streamed body or background tasks) has finished, which pins
+    a pool connection for minutes and lets the client see success before the commit.
+    """
     with session_scope() as session:
         yield session
 
@@ -36,17 +42,20 @@ class CurrentUser:
 _UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
 
 
-def current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> CurrentUser:
+def current_user(token: Optional[str] = Depends(oauth2_scheme)) -> CurrentUser:
+    """Decode the access token and re-load the user in a short transaction of its own (never held
+    for the rest of the request: streamed answers and background jobs must not pin a connection)."""
     if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated.", headers=_UNAUTHORIZED)
     try:
         user_id = decode_access_token(token)
     except InvalidToken:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token.", headers=_UNAUTHORIZED) from None
-    user = db.get(User, user_id)
-    if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account is inactive.", headers=_UNAUTHORIZED)
-    return CurrentUser(user.id, user.username, user.role.value)  # role from the DB, never from the token
+    with session_scope() as db:
+        user = db.get(User, user_id)
+        if user is None or not user.is_active:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account is inactive.", headers=_UNAUTHORIZED)
+        return CurrentUser(user.id, user.username, user.role.value)  # role from the DB, never from the token
 
 
 def require_roles(*roles: str):

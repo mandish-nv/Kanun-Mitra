@@ -28,6 +28,18 @@ def _require_assistant(user: CurrentUser, assistant: AssistantKind) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You don't have access to this assistant.")
 
 
+def _authorize_chat(session: Session, user: CurrentUser, chat) -> AssistantKind:
+    """Live check that the owner may still use this chat: page access, and for organization chats
+    current access to that organization (revoked membership/ownership, deactivated org, demotion)."""
+    kind = AssistantKind(chat.assistant)
+    _require_assistant(user, kind)
+    if kind == AssistantKind.ORGANIZATION and not (
+        chat.organization_id and authz.can_query_org(session, user.id, user.role, chat.organization_id)
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You no longer have access to this organization.")
+    return kind
+
+
 def _chat_out(c) -> schemas.ChatOut:
     return schemas.ChatOut(id=c.id, title=c.title, assistant=AssistantKind(c.assistant).value,
                            organization_id=c.organization_id)
@@ -42,7 +54,7 @@ def list_chats(
     assistant: schemas.AssistantLiteral,
     org_id: Optional[uuid.UUID] = None,
     user: CurrentUser = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     kind = AssistantKind(assistant)
     _require_assistant(user, kind)
@@ -52,7 +64,7 @@ def list_chats(
 
 
 @router.post("", response_model=schemas.ChatOut)
-def open_chat(body: schemas.ChatOpenIn, user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
+def open_chat(body: schemas.ChatOpenIn, user: CurrentUser = Depends(current_user), db: Session = Depends(get_db, scope="function")):
     kind = AssistantKind(body.assistant)
     _require_assistant(user, kind)
     opener = chat_svc.get_or_create_latest_session if body.mode == "latest" else chat_svc.start_new_session
@@ -64,9 +76,10 @@ def get_messages(
     chat_id: uuid.UUID,
     last: Optional[int] = Query(None, ge=1, le=1000),
     user: CurrentUser = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
-    chat_svc.get_session(db, chat_id, user.id)  # ownership (404 otherwise)
+    chat = chat_svc.get_session(db, chat_id, user.id)  # ownership (404 otherwise)
+    _authorize_chat(db, user, chat)  # stored answers include organization chunks
     messages = chat_svc.get_messages(db, chat_id, user.id, last=last)
     return schemas.MessagesOut(messages=messages, total=chat_svc.count_messages(db, chat_id))
 
@@ -81,12 +94,7 @@ def ask(chat_id: uuid.UUID, body: schemas.AskIn, user: CurrentUser = Depends(cur
     # Short transaction: authorize live, read history, persist the question. Generation runs afterwards.
     with session_scope() as session:
         chat = chat_svc.get_session(session, chat_id, user.id)
-        kind = AssistantKind(chat.assistant)
-        _require_assistant(user, kind)
-        if kind == AssistantKind.ORGANIZATION and not (
-            chat.organization_id and authz.can_query_org(session, user.id, user.role, chat.organization_id)
-        ):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "You no longer have access to this organization.")
+        kind = _authorize_chat(session, user, chat)
         history = history_for_prompt(session, chat_id, user.id)
         chat_svc.add_message(session, chat_id, user.id, "user", body.content)
 

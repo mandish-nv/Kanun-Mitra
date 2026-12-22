@@ -2,6 +2,7 @@
 re-loads the user from Postgres (see deps.current_user)."""
 import logging
 import secrets
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -11,6 +12,7 @@ from kanun_mitra.config import settings
 
 ALGORITHM = "HS256"
 _ephemeral_secret: str | None = None
+_secret_lock = threading.Lock()
 _warned_short = False
 
 
@@ -27,10 +29,11 @@ def _secret() -> str:
         if len(settings.JWT_SECRET.encode()) < 32 and not _warned_short:
             _warn_short()
         return settings.JWT_SECRET
-    if _ephemeral_secret is None:
-        _ephemeral_secret = secrets.token_urlsafe(48)
-        logging.warning("JWT_SECRET is not set: using a random per-process secret (development only; "
-                        "tokens become invalid on restart and across workers).")
+    with _secret_lock:  # two threads must not mint two different secrets
+        if _ephemeral_secret is None:
+            _ephemeral_secret = secrets.token_urlsafe(48)
+            logging.warning("JWT_SECRET is not set: using a random per-process secret (development only; "
+                            "tokens become invalid on restart and across workers).")
     return _ephemeral_secret
 
 

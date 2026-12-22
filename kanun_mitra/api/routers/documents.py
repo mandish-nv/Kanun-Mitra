@@ -73,18 +73,27 @@ async def upload(
     payloads = [(f.filename or f"document_{i + 1}.pdf", await _read_limited(f, limit)) for i, f in enumerate(files)]
 
     results: list[schemas.UploadResultOut] = []
-    for filename, data in payloads:
-        if not data.startswith(b"%PDF"):
-            results.append(schemas.UploadResultOut(filename=filename, status="rejected", error="Not a PDF file."))
-            continue
-        try:
-            document_id = await run_in_threadpool(pipeline.register_upload, data, filename, ingest_target,
-                                                  uploaded_by=user.id)
-        except Conflict as e:
-            results.append(schemas.UploadResultOut(filename=filename, status="duplicate", error=str(e)))
-            continue
+    jobs: list[tuple[uuid.UUID, bytes, str]] = []
+    try:
+        for filename, data in payloads:
+            if not data.startswith(b"%PDF"):
+                results.append(schemas.UploadResultOut(filename=filename, status="rejected", error="Not a PDF file."))
+                continue
+            try:
+                document_id = await run_in_threadpool(pipeline.register_upload, data, filename, ingest_target,
+                                                      uploaded_by=user.id)
+            except Conflict as e:
+                results.append(schemas.UploadResultOut(filename=filename, status="duplicate", error=str(e)))
+                continue
+            jobs.append((document_id, data, filename))
+            results.append(schemas.UploadResultOut(filename=filename, status="processing", document_id=document_id))
+    except Exception:
+        # Nothing was scheduled: don't leave earlier files of this request stuck in 'processing'.
+        await run_in_threadpool(pipeline.abandon_registered, [j[0] for j in jobs],
+                                "Upload request failed before processing started.")
+        raise
+    for document_id, data, filename in jobs:
         background.add_task(pipeline.process_registered_document, document_id, data, filename, ingest_target)
-        results.append(schemas.UploadResultOut(filename=filename, status="processing", document_id=document_id))
     return schemas.UploadOut(files=results)
 
 
@@ -93,7 +102,7 @@ def list_documents(
     target: Optional[DocumentTarget] = None,
     org_id: Optional[uuid.UUID] = None,
     user: CurrentUser = Depends(current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db, scope="function"),
 ):
     visible = _visible_org_ids(db, user)
     if visible is not None:
@@ -106,7 +115,7 @@ def list_documents(
 
 
 @router.get("/{document_id}", response_model=schemas.DocumentOut)
-def get_document(document_id: uuid.UUID, user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
+def get_document(document_id: uuid.UUID, user: CurrentUser = Depends(current_user), db: Session = Depends(get_db, scope="function")):
     visible = _visible_org_ids(db, user)
     doc = doc_svc.get_document(db, document_id)  # NotFound -> 404
     if visible is not None and doc.organization_id not in visible:

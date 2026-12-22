@@ -118,6 +118,8 @@ def test_moved_employee_loses_old_org_immediately(api, as_user, db, seeded, two_
         org_svc.set_employee_org(s, uuid.UUID(seeded["employee1"]["id"]), two_tenants["b"].id)
     r = api.post(f"{API}/chats/{chat['id']}/messages", headers=h, json={"content": "anything"})
     assert r.status_code == 403
+    # nor can they still read that chat's stored answers (which embed the org's chunks)
+    assert api.get(f"{API}/chats/{chat['id']}/messages", headers=h).status_code == 403
     assert [o["name"] for o in api.get(f"{API}/me/orgs", headers=h).json()] == ["Beta Bank"]
 
 

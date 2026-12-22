@@ -10,6 +10,7 @@ Every chunk carries `document_id`, linking it to the Postgres `documents` regist
 No Streamlit imports: progress is reported through an optional callback, results are returned.
 """
 import bisect
+import contextlib
 import logging
 import os
 import re
@@ -341,6 +342,72 @@ def _process_one(
         return IngestResult(filename, "failed", str(document_id), error=str(e))
 
 
+class _Keepalive:
+    """Heartbeats a registered document from a side thread while its job waits for INGEST_LOCK and
+    while it runs (parsing, embedding), so a live job is never expired as stale. Expiry therefore
+    only hits rows whose process died. The per-batch heartbeat in `_process_one` still detects a
+    document deleted meanwhile."""
+
+    def __init__(self, document_id: uuid.UUID, interval: Optional[float] = None):
+        self.document_id = document_id
+        self.interval = config.INGEST_KEEPALIVE_SECONDS if interval is None else interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"ingest-keepalive-{document_id}", daemon=True)
+
+    def _run(self) -> None:
+        from kanun_mitra.db import session_scope
+        from kanun_mitra.services import documents as doc_svc
+
+        while not self._stop.wait(self.interval):
+            try:
+                with session_scope() as session:
+                    if not doc_svc.heartbeat(session, self.document_id):
+                        return  # no longer processing (finished, deleted or expired)
+            except Exception as e:
+                logging.warning(f"Ingestion keepalive failed for {self.document_id}: {e}")
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        return False
+
+
+def expire_stale_documents(minutes: Optional[int] = None) -> int:
+    """Expire 'processing' rows whose job died, and delete the partial vectors they left behind."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    with session_scope() as session:
+        expired = doc_svc.expire_stale_processing(session, minutes)
+    if expired:
+        logging.warning(f"Expired {len(expired)} interrupted ingestion(s); removing their partial vectors.")
+        client = resources.get_qdrant_client()
+        for document_id, collection in expired:
+            try:
+                if client is not None and client.collection_exists(collection_name=collection):
+                    delete_document_vectors(client, collection, str(document_id))
+            except Exception:
+                logging.exception(f"Could not remove partial vectors of {document_id}")
+    return len(expired)
+
+
+def abandon_registered(document_ids: Sequence[uuid.UUID], reason: str) -> None:
+    """Mark rows registered by a request that failed before scheduling their processing."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    for document_id in document_ids:
+        try:
+            with session_scope() as session:
+                doc_svc.mark_failed(session, document_id, reason)
+        except Exception:
+            logging.exception(f"Could not mark {document_id} as failed")
+
+
 def register_upload(
     data: bytes, filename: str, target: IngestTarget, *, uploaded_by: Optional[uuid.UUID]
 ) -> uuid.UUID:
@@ -348,6 +415,10 @@ def register_upload(
     from kanun_mitra.db import session_scope
     from kanun_mitra.services import documents as doc_svc
 
+    try:
+        expire_stale_documents()  # dead jobs must not block a re-upload, nor leave vectors behind
+    except Exception:
+        logging.exception("Stale-ingestion cleanup failed")
     with session_scope() as session:
         return doc_svc.register_document(
             session,
@@ -365,7 +436,7 @@ def process_registered_document(document_id: uuid.UUID, data: bytes, filename: s
     from kanun_mitra.db import session_scope
     from kanun_mitra.services import documents as doc_svc
 
-    with INGEST_LOCK:
+    with _Keepalive(document_id), INGEST_LOCK:  # alive while queued behind other uploads, too
         try:
             res = _load_resources()
             collection = target_collection(target)
@@ -431,8 +502,9 @@ def ingest_documents_to_qdrant(
                 logging.exception(f"Ingestion failed for {filename}")
                 results.append(IngestResult(filename, "failed", error=str(e)))
                 continue
-            results.append(_process_one(res, collection, data, filename, target, document_id, offsets,
-                                        use_registry=use_registry))
+            with _Keepalive(document_id) if use_registry else contextlib.nullcontext():
+                results.append(_process_one(res, collection, data, filename, target, document_id, offsets,
+                                            use_registry=use_registry))
 
     if on_progress:
         on_progress(1.0, f"Done: {collection}")

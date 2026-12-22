@@ -1,4 +1,5 @@
 """Compliant rule-book generation: industry rules + retrieved laws -> rule book -> compliance audit."""
+import logging
 from typing import Dict, List, Optional, Tuple
 
 from kanun_mitra import config
@@ -70,8 +71,9 @@ def generate_compliant_rules(
         generated_rules = rule_response.text
         if meta is not None:
             meta["llm_provider"] = rule_response.provider
-    except Exception as e:
-        return f"Error generating rules: {e}", "", final_docs
+    except Exception:
+        logging.exception("Rule-book generation failed")
+        return "Error generating rules: the language model is unavailable. Please try again later.", "", final_docs
 
     # 4. Compliance Audit
     audit_prompt = f"LEGAL CONTEXT:\n{legal_context_str}\n\nDRAFTED RULE BOOK:\n{generated_rules}"
@@ -83,7 +85,8 @@ def generate_compliant_rules(
             temperature=0.1,
             provider=llm_provider,
         ).text
-    except Exception as e:
-        compliance_report = f"Audit failed: {e}"
+    except Exception:
+        logging.exception("Compliance audit failed")
+        compliance_report = "Audit failed: the language model is unavailable. Please try again later."
 
     return generated_rules, compliance_report, final_docs

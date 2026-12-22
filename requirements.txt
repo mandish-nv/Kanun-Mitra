@@ -23,7 +23,7 @@ pymupdf>=1.24
 pymupdf4llm>=0.0.17
 
 # --- API (FastAPI backend) ---
-fastapi>=0.115
+fastapi>=0.121
 uvicorn[standard]>=0.30
 PyJWT>=2.8
 python-multipart>=0.0.9
