@@ -13,6 +13,7 @@ import bisect
 import logging
 import os
 import re
+import threading
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence, Tuple
@@ -257,6 +258,127 @@ def _upsert_chunks(client, collection, dense_model, sparse_model, chunks: List[C
     return offset
 
 
+# One ingestion at a time per process: avoids races on the chunk-id offsets and CPU contention.
+INGEST_LOCK = threading.Lock()
+
+
+@dataclass
+class _Resources:
+    client: Any
+    dense: Any
+    sparse: Any
+
+
+def _load_resources() -> _Resources:
+    dense_model = resources.get_dense_model()
+    sparse_model = resources.get_sparse_model()
+    client = resources.get_qdrant_client()
+    if not dense_model or not sparse_model or not client:
+        raise RuntimeError("Resources not loaded (embedding models or Qdrant). Ingestion cannot proceed.")
+    return _Resources(client, dense_model, sparse_model)
+
+
+def _process_one(
+    res: _Resources,
+    collection: str,
+    data: bytes,
+    filename: str,
+    target: IngestTarget,
+    document_id: uuid.UUID,
+    offsets: List[int],
+    *,
+    use_registry: bool,
+) -> IngestResult:
+    """Chunk, embed and upsert one registered file; on failure remove its partial vectors and mark
+    it failed. `offsets` = [global_chunk_id, next file_chunk_id], updated in place on success."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    vectors_written = False
+    try:
+        chunks, page_count = chunk_pdf(data)
+        base_payload = {"source_file": filename, "document_id": str(document_id)}
+        if target.organization_id:
+            base_payload["organization_id"] = str(target.organization_id)
+
+        def _heartbeat():
+            # Keeps the row from being expired as stale; aborts if it was deleted meanwhile.
+            if use_registry:
+                with session_scope() as session:
+                    if not doc_svc.heartbeat(session, document_id):
+                        raise IngestAborted("Document was deleted or expired during ingestion.")
+
+        vectors_written = True
+        next_offset = _upsert_chunks(
+            res.client, collection, res.dense, res.sparse, chunks,
+            base_payload=base_payload, global_chunk_id=offsets[0],
+            first_file_chunk_id=offsets[1], batch_size=max(1, config.INGEST_BATCH_SIZE),
+            on_batch=_heartbeat,
+        )
+        if use_registry:
+            with session_scope() as session:
+                ready = doc_svc.mark_ready(session, document_id, page_count=page_count, chunk_count=len(chunks))
+            if not ready:
+                raise IngestAborted("Document was deleted or expired during ingestion.")
+        offsets[0] += 1
+        offsets[1] = next_offset
+        return IngestResult(filename, "ingested", str(document_id), page_count, len(chunks))
+
+    except Exception as e:
+        logging.exception(f"Ingestion failed for {filename}")
+        if vectors_written:
+            # Never leave partial (searchable) chunks behind.
+            try:
+                delete_document_vectors(res.client, collection, str(document_id))
+            except Exception:
+                logging.exception("Could not remove partial vectors")
+        if use_registry:
+            try:
+                with session_scope() as session:
+                    doc_svc.mark_failed(session, document_id, f"{type(e).__name__}: {e}")
+            except Exception:
+                logging.exception("Could not mark document as failed")
+        return IngestResult(filename, "failed", str(document_id), error=str(e))
+
+
+def register_upload(
+    data: bytes, filename: str, target: IngestTarget, *, uploaded_by: Optional[uuid.UUID]
+) -> uuid.UUID:
+    """Create the 'processing' registry row for an upload. Raises services Conflict on duplicates."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    with session_scope() as session:
+        return doc_svc.register_document(
+            session,
+            filename=filename,
+            content_sha256=doc_svc.sha256_bytes(data),
+            target=target.kind,
+            organization_id=target.organization_id,
+            collection_name=target_collection(target),
+            uploaded_by=uploaded_by,
+        )
+
+
+def process_registered_document(document_id: uuid.UUID, data: bytes, filename: str, target: IngestTarget) -> IngestResult:
+    """Background-job entry point (API): process a file already registered with `register_upload`."""
+    from kanun_mitra.db import session_scope
+    from kanun_mitra.services import documents as doc_svc
+
+    with INGEST_LOCK:
+        try:
+            res = _load_resources()
+            collection = target_collection(target)
+            ensure_collection(res.client, collection)
+            offsets = list(_get_last_offsets(res.client, collection))
+        except Exception as e:
+            logging.exception(f"Ingestion could not start for {filename}")
+            with session_scope() as session:
+                doc_svc.mark_failed(session, document_id, f"{type(e).__name__}: {e}")
+            return IngestResult(filename, "failed", str(document_id), error=str(e))
+        return _process_one(res, collection, data, filename, target, document_id, offsets, use_registry=True)
+
+
 def ingest_documents_to_qdrant(
     pdf_files,
     target: IngestTarget,
@@ -267,14 +389,13 @@ def ingest_documents_to_qdrant(
     on_progress: Optional[ProgressCallback] = None,
 ) -> List[IngestResult]:
     """
-    Ingest one or more PDFs (paths, bytes or file-like objects) into the target collection.
+    Ingest one or more PDFs (paths, bytes or file-like objects) into the target collection, synchronously.
 
     actor:        session user {"id", "role"}; when given, permission is checked with services.authz
     use_registry: record each file in the Postgres `documents` registry (dedupe by SHA-256)
     """
     from kanun_mitra.db import session_scope
     from kanun_mitra.services import authz
-    from kanun_mitra.services import documents as doc_svc
     from kanun_mitra.services.errors import Conflict, PermissionDenied
 
     if not pdf_files:
@@ -288,85 +409,30 @@ def ingest_documents_to_qdrant(
             if not authz.can_ingest(session, uploaded_by, actor.get("role", ""), target):
                 raise PermissionDenied("You are not allowed to ingest into this target.")
 
-    dense_model = resources.get_dense_model()
-    sparse_model = resources.get_sparse_model()
-    client = resources.get_qdrant_client()
-    if not dense_model or not sparse_model or not client:
-        raise RuntimeError("Resources not loaded (embedding models or Qdrant). Ingestion cannot proceed.")
-
+    res = _load_resources()
     collection = target_collection(target)
-    ensure_collection(client, collection)
-    product_offset, offset = _get_last_offsets(client, collection)
-
     results: List[IngestResult] = []
     total = len(pdf_files)
-    for i, pdf_file in enumerate(pdf_files):
-        filename = _resolve_display_name(pdf_file, i, display_names)
-        if on_progress:
-            on_progress(i / total, f"Processing {filename} ({i + 1}/{total})")
-        document_id: Optional[uuid.UUID] = None
-        vectors_written = False
-        try:
-            data = _read_bytes(pdf_file)
-            if use_registry:
-                with session_scope() as session:
-                    document_id = doc_svc.register_document(
-                        session,
-                        filename=filename,
-                        content_sha256=doc_svc.sha256_bytes(data),
-                        target=target.kind,
-                        organization_id=target.organization_id,
-                        collection_name=collection,
-                        uploaded_by=uploaded_by,
-                    )
-            else:
-                document_id = uuid.uuid4()
-
-            chunks, page_count = chunk_pdf(data)
-            base_payload = {"source_file": filename, "document_id": str(document_id)}
-            if target.organization_id:
-                base_payload["organization_id"] = str(target.organization_id)
-
-            def _heartbeat(doc_id=document_id):
-                # Keeps the row from being expired as stale; aborts if it was deleted meanwhile.
-                if use_registry:
-                    with session_scope() as session:
-                        if not doc_svc.heartbeat(session, doc_id):
-                            raise IngestAborted("Document was deleted or expired during ingestion.")
-
-            vectors_written = True
-            offset = _upsert_chunks(
-                client, collection, dense_model, sparse_model, chunks,
-                base_payload=base_payload, global_chunk_id=product_offset,
-                first_file_chunk_id=offset, batch_size=max(1, config.INGEST_BATCH_SIZE),
-                on_batch=_heartbeat,
-            )
-            product_offset += 1
-
-            if use_registry:
-                with session_scope() as session:
-                    ready = doc_svc.mark_ready(session, document_id, page_count=page_count, chunk_count=len(chunks))
-                if not ready:
-                    raise IngestAborted("Document was deleted or expired during ingestion.")
-            results.append(IngestResult(filename, "ingested", str(document_id), page_count, len(chunks)))
-
-        except Conflict as e:
-            results.append(IngestResult(filename, "duplicate", error=str(e)))
-        except Exception as e:
-            logging.exception(f"Ingestion failed for {filename}")
-            if vectors_written and document_id is not None:
-                # Never leave partial (searchable) chunks behind.
-                try:
-                    delete_document_vectors(client, collection, str(document_id))
-                except Exception:
-                    logging.exception("Could not remove partial vectors")
-            if use_registry and document_id is not None:
-                try:
-                    with session_scope() as session:
-                        doc_svc.mark_failed(session, document_id, f"{type(e).__name__}: {e}")
-                except Exception:
-                    logging.exception("Could not mark document as failed")
-            results.append(IngestResult(filename, "failed", str(document_id) if document_id else None, error=str(e)))
+    with INGEST_LOCK:
+        ensure_collection(res.client, collection)
+        offsets = list(_get_last_offsets(res.client, collection))
+        for i, pdf_file in enumerate(pdf_files):
+            filename = _resolve_display_name(pdf_file, i, display_names)
+            if on_progress:
+                on_progress(i / total, f"Processing {filename} ({i + 1}/{total})")
+            try:
+                data = _read_bytes(pdf_file)
+                document_id = (register_upload(data, filename, target, uploaded_by=uploaded_by)
+                               if use_registry else uuid.uuid4())
+            except Conflict as e:
+                results.append(IngestResult(filename, "duplicate", error=str(e)))
+                continue
+            except Exception as e:
+                logging.exception(f"Ingestion failed for {filename}")
+                results.append(IngestResult(filename, "failed", error=str(e)))
+                continue
+            results.append(_process_one(res, collection, data, filename, target, document_id, offsets,
+                                        use_registry=use_registry))
 
     if on_progress:
         on_progress(1.0, f"Done: {collection}")

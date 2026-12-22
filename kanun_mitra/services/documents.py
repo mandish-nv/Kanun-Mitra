@@ -160,8 +160,10 @@ def list_documents(
     organization_id: Optional[uuid.UUID] = None,
     include_deleted: bool = False,
     document_id: Optional[uuid.UUID] = None,
+    organization_ids: Optional[list[uuid.UUID]] = None,
     limit: int = 500,
 ) -> list[DocumentInfo]:
+    """`organization_ids` restricts to documents of those organizations (an empty list matches nothing)."""
     stmt = (
         select(Document, Organization.name, User.username)
         .outerjoin(Organization, Organization.id == Document.organization_id)
@@ -175,6 +177,8 @@ def list_documents(
         stmt = stmt.where(Document.target == target)
     if organization_id is not None:
         stmt = stmt.where(Document.organization_id == organization_id)
+    if organization_ids is not None:
+        stmt = stmt.where(Document.organization_id.in_(organization_ids))
     if not include_deleted:
         stmt = stmt.where(Document.status != DocumentStatus.DELETED)
     return [

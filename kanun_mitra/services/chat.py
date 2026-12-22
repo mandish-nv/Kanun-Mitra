@@ -71,6 +71,22 @@ def get_or_create_latest_session(
     return _info(chat) if chat else create_session(session, user_id, assistant, organization_id)
 
 
+def start_new_session(
+    session: Session, user_id: uuid.UUID, assistant: AssistantKind, organization_id: Optional[uuid.UUID] = None
+) -> ChatSessionInfo:
+    """Start a new chat, reusing the newest one if it has no messages yet (no empty-chat pile-up)."""
+    _check_scope(session, user_id, assistant, organization_id)
+    latest = session.scalar(
+        select(ChatSession)
+        .where(ChatSession.user_id == user_id, ChatSession.assistant == assistant, _org_cond(organization_id))
+        .order_by(ChatSession.updated_at.desc())
+        .limit(1)
+    )
+    if latest is not None and count_messages(session, latest.id) == 0:
+        return _info(latest)
+    return create_session(session, user_id, assistant, organization_id)
+
+
 def list_sessions(
     session: Session, user_id: uuid.UUID, assistant: AssistantKind, organization_id: Optional[uuid.UUID] = None, limit: int = 20
 ) -> list[ChatSessionInfo]:
@@ -83,6 +99,11 @@ def list_sessions(
     return [_info(s) for s in rows]
 
 
+def get_session(session: Session, session_id: uuid.UUID, user_id: uuid.UUID) -> ChatSessionInfo:
+    """A chat session owned by `user_id` (NotFound otherwise)."""
+    return _info(_owned(session, session_id, user_id))
+
+
 def add_message(
     session: Session,
     session_id: uuid.UUID,
@@ -92,12 +113,16 @@ def add_message(
     *,
     sources: Optional[list] = None,
     meta: Optional[dict[str, Any]] = None,
-) -> None:
+) -> int:
+    """Append a message; returns its id."""
     chat = _owned(session, session_id, user_id)
-    session.add(ChatMessage(session_id=session_id, role=role, content=content, sources=sources, meta=meta))
+    message = ChatMessage(session_id=session_id, role=role, content=content, sources=sources, meta=meta)
+    session.add(message)
     if role == "user" and chat.title == "New chat":
         chat.title = (content.strip().splitlines() or ["New chat"])[0][:60] or "New chat"
     chat.updated_at = func.now()
+    session.flush()
+    return message.id
 
 
 def get_messages(
