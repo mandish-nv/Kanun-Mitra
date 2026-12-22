@@ -2,7 +2,7 @@
 
 Kanun Mitra is an AI-driven legal assistant that helps users understand Nepal's laws, gives clear, cited answers, and helps organizations stay legally compliant. It turns Nepal's complex legal system into a conversational experience, and it can draft compliant organizational rule books.
 
-Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: PDFs are converted to Markdown, chunked, embedded with **dense + sparse** vectors in **Qdrant**, and retrieved with multi-query search, **Reciprocal Rank Fusion** and **cross-encoder re-ranking**. A **LangGraph** pipeline orchestrates the steps. Answers come from **Google Gemini**, with automatic fallback to a local **Ollama** model. **Postgres** stores users, organizations, the document registry, chat history, rule books and an audit log. Organization documents are isolated per tenant.
+Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: PDFs are converted to Markdown, chunked, embedded with **dense + sparse** vectors in **Qdrant**, and retrieved with multi-query search, **Reciprocal Rank Fusion** and **cross-encoder re-ranking**. A **LangGraph** pipeline orchestrates the steps. A **FastAPI** backend owns the models, Qdrant and Postgres and streams answers; the **Streamlit** UI is a thin client of that API. Answers come from **Google Gemini**, with automatic fallback to a local **Ollama** model. **Postgres** stores users, organizations, the document registry, chat history, rule books and an audit log. Organization documents are isolated per tenant.
 
 ---
 
@@ -10,21 +10,23 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 
 | Feature | Description |
 |---|---|
-| 📜 **Legal Assistant** | Chat over ingested Nepali laws, with source chunks, page numbers and search transparency. |
+| 📜 **Legal Assistant** | Chat over ingested Nepali laws, with source chunks, page numbers and search transparency. Answers stream in token by token. |
 | 🏢 **Organization Assistant** | Chat over **one organization's** documents. Employees see their organization; admins pick among organizations they own; developers can pick any. |
-| 📄 **Document Ingestion** | Developers upload to the legal knowledge base or any organization; admins upload only to organizations they own. Batched embedding; duplicates skipped by content hash. |
+| 📄 **Document Ingestion** | Developers upload to the legal knowledge base or any organization; admins upload only to organizations they own. Uploads return immediately and are processed in the background (status updates live); batched embedding; duplicates skipped by content hash. |
 | 💾 **Persistent chats** | Conversations are saved per user, assistant and organization. Recent turns feed follow-up questions; only the latest 20 messages render, with older ones on demand. |
 | ⚙️ **Rule Generator** | Builds a structured rule book for an industry from retrieved laws, industry mandates and custom requirements, then runs an automated compliance audit. Results are saved to your history. |
 | 🛠️ **Developer Dashboard** | Manage organizations and owners, users and roles, employee memberships, ingested documents, and the audit log. |
 | 🔐 **Role-based access** | Enforced on every page, including direct URL access, and re-checked against the database on every interaction (deactivation or role changes apply immediately). Passwords are bcrypt-hashed; logins and changes are audited. |
 | 🔁 **LLM fallback** | `auto` mode uses Gemini and falls back to local Ollama when the key is missing or calls fail. After an auth error or exhausted rate limit, Gemini is skipped for a cooldown period while Ollama handles requests. Admins and developers can switch provider from the sidebar. |
+| 🌐 **REST API** | FastAPI under `/api/v1` with OAuth2 password login, short-lived JWT access tokens and rotating refresh tokens; interactive docs at `/docs`. |
 | 🎯 **Page filtering** | Queries such as "what does page 10 say" are restricted to chunks that start on that page, using a Qdrant payload filter. |
 
 ## Technology stack
 
 | Layer | Technology |
 |---|---|
-| UI | [Streamlit](https://streamlit.io) (multipage app) |
+| UI | [Streamlit](https://streamlit.io) (multipage app, API client via `httpx`) |
+| API | [FastAPI](https://fastapi.tiangolo.com) + uvicorn; JWT (PyJWT) access tokens, hashed rotating refresh tokens; SSE streaming |
 | Orchestration | [LangGraph](https://langchain-ai.github.io/langgraph/) |
 | Vector DB | [Qdrant](https://qdrant.tech) (named dense + sparse vectors, RRF fusion) |
 | Dense embeddings | `sentence-transformers/all-MiniLM-L6-v2` (384-d) via `langchain-huggingface` |
@@ -41,27 +43,26 @@ Under the hood it is a **hybrid Retrieval-Augmented Generation (RAG)** system: P
 
 ```mermaid
 flowchart LR
-    subgraph UI["Streamlit UI"]
+    subgraph UI["Streamlit UI (thin client)"]
         APP["app.py<br/>Login"]
-        LA["Legal Assistant"]
-        OA["Organization Assistant"]
-        DI["Document Ingestion"]
-        RG["Rule Generator"]
-        DD["Developer Dashboard"]
+        PAGES["pages/*<br/>Legal · Organization · Ingestion · Rules · Dashboard"]
+        UIC["kanun_mitra.ui<br/>api_client · auth · components · chat"]
     end
 
-    subgraph PKG["kanun_mitra package"]
-        AUTH["auth"]
-        UIC["ui: components / chat"]
-        GRAPH["rag.graph<br/>LangGraph"]
-        QA["rag.qa"]
+    subgraph API["FastAPI backend (kanun_mitra.api)"]
+        ROUT["routers<br/>auth · me · meta · chats (SSE) · documents · rulebooks · admin"]
+        DEPS["deps: JWT → user re-loaded from Postgres"]
+        BG["BackgroundTasks<br/>ingestion jobs"]
+    end
+
+    subgraph CORE["Domain (kanun_mitra)"]
+        SVC["services<br/>users · orgs · authz · tokens · documents · chat · rulebooks · audit"]
+        GRAPH["rag.graph / rag.qa<br/>refine → retrieve → generate (stream)"]
         RULES["rag.rule_generator"]
-        SEARCH["retrieval.search"]
         ING["ingestion.pipeline"]
+        SEARCH["retrieval.search"]
         LLM["llm.client router"]
-        RES["core.resources"]
-        SVC["services<br/>users · orgs · authz · documents · chat · rulebooks · audit"]
-        CFG["config (used by all)"]
+        RES["core.resources<br/>models + Qdrant client"]
     end
 
     subgraph EXT["External services"]
@@ -71,21 +72,22 @@ flowchart LR
         OLL["Ollama local"]
     end
 
-    APP --> AUTH --> SVC
-    LA & OA --> UIC --> GRAPH --> QA
-    UIC --> SVC
-    RG --> RULES
-    RG & DD --> SVC
-    DI --> ING --> SVC
+    APP & PAGES --> UIC
+    UIC -- "HTTP + Bearer JWT<br/>SSE for answers" --> ROUT
+    ROUT --> DEPS --> SVC
+    ROUT --> GRAPH & RULES
+    ROUT --> BG --> ING
     SVC --> PG
-    QA & RULES --> SEARCH
-    QA & RULES --> LLM
-    SEARCH --> RES
+    ING --> SVC
+    GRAPH & RULES --> SEARCH --> RES
+    GRAPH & RULES --> LLM
     ING --> RES
     RES --> QD
     LLM --> GEM
     LLM -. fallback .-> OLL
 ```
+
+The UI never imports database, service or model code (enforced by `tests/test_boundaries.py`), and the backend never imports Streamlit.
 
 ### Question-answering pipeline (LangGraph)
 
@@ -161,16 +163,17 @@ Kanun-Mitra/
 │   ├── Rule_Generator.py
 │   └── Developer_Dashboard.py
 ├── kanun_mitra/                # Application package
+│   ├── api/                    # FastAPI app: routers, JWT security, deps, schemas, SSE chat streaming
 │   ├── config/                 # settings (env), prompts, industry rules loader
-│   ├── core/resources.py       # cached Qdrant client, embedding and re-rank models
+│   ├── core/resources.py       # thread-safe Qdrant client, embedding and re-rank models
 │   ├── llm/                    # Gemini + Ollama providers, generate() router, retry
 │   ├── retrieval/search.py     # hybrid search, RRF, re-ranking, page filter
 │   ├── rag/                    # qa pipeline, LangGraph graph, rule generator
 │   ├── ingestion/pipeline.py   # PDF → chunks → batched vectors → Qdrant (+ registry, delete)
 │   ├── db/                     # SQLAlchemy models, engine, session_scope()
-│   ├── services/               # business logic: users, organizations, authz, documents, chat, rulebooks, audit
-│   ├── auth/                   # bcrypt passwords, Streamlit session adapter
-│   ├── ui/                     # page scaffold + role guard, sidebar, persistent chat page
+│   ├── services/               # business logic: users, organizations, authz, tokens, documents, chat, rulebooks, audit
+│   ├── auth/                   # bcrypt password hashing (server side)
+│   ├── ui/                     # Streamlit side: API client, login, page scaffold, streaming chat page
 │   └── cli.py                  # init-db, create-developer, seed-demo, migrate-qdrant-org
 ├── migrations/                 # Alembic migrations (alembic.ini at the root)
 ├── resources/
@@ -178,8 +181,8 @@ Kanun-Mitra/
 ├── assets/images/              # UI images
 ├── docs/
 │   ├── ARCHITECTURE.md         # architecture, module graph, ER diagram
-│   └── FASTAPI_MIGRATION_PLAN.md  # plan: FastAPI backend + lighter Streamlit UI
-├── tests/                      # pytest suite (unit, ingestion, app, opt-in e2e)
+│   └── FASTAPI_MIGRATION_PLAN.md  # FastAPI split: what's done (phases 1-4) and what's next
+├── tests/                      # pytest: unit, services (Postgres), api/, AppTest UI, boundaries, opt-in e2e
 ├── .env.example                # all configuration variables
 ├── requirements.txt
 └── pytest.ini
@@ -261,6 +264,12 @@ cp .env.example .env
 | `GEMINI_COOLDOWN_SECONDS` | `600` | Skip Gemini after auth errors (401/403), when Ollama is configured |
 | `GEMINI_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | Skip Gemini after exhausted rate-limit retries, when Ollama is configured |
 | `INGEST_STALE_MINUTES` | `30` | A document stuck in `processing` this long (e.g. crashed upload) is marked failed so it can be re-uploaded |
+| `API_BASE_URL` | `http://localhost:8000` | Where the Streamlit UI reaches the API |
+| `API_TIMEOUT_SECONDS` | `600` | UI → API request timeout (rule generation can be slow on a local model) |
+| `JWT_SECRET` | – (random per process) | **Set in production**: a long random value (≥ 32 bytes). Empty = development only; tokens die on restart |
+| `JWT_ACCESS_MINUTES` / `JWT_REFRESH_DAYS` | `15` / `7` | Access-token and refresh-token lifetimes |
+| `MAX_UPLOAD_MB` | `50` | Per-file upload limit (413 above it) |
+| `API_CORS_ORIGINS` | – (CORS off) | Comma-separated origins allowed to call the API from a browser |
 | `DENSE_MODEL_NAME` | `all-MiniLM-L6-v2` | Dense embedding model (must stay 384-d) |
 | `RERANK_MODEL_NAME` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Re-ranker |
 
@@ -282,23 +291,45 @@ python -m kanun_mitra.cli migrate-qdrant-org --org default-organization
 ```
 
 ### 8. Run
+Start the API, then the UI, in two terminals:
 ```bash
-streamlit run app.py
+uvicorn kanun_mitra.api.app:app --port 8000      # API (loads models at startup); docs at http://localhost:8000/docs
+streamlit run app.py                             # UI (talks to API_BASE_URL)
 ```
-Log in, ingest PDFs on **Document Ingestion**, then ask questions.
+Run the API with **one worker**: models and background ingestion jobs live in the process. Log in, ingest PDFs on **Document Ingestion**, then ask questions.
+
+### API overview
+All endpoints are under `/api/v1`; everything except `health`, `ready` and `auth/*` needs `Authorization: Bearer <access token>`.
+
+| Area | Endpoints |
+|---|---|
+| Auth | `POST /auth/token` (OAuth2 form) → access + refresh token · `POST /auth/refresh` (rotates) · `POST /auth/logout` (revokes) |
+| You | `GET /me` (role, pages) · `GET /me/orgs` · `GET /me/ingest-targets` |
+| Chats | `POST /chats` (open latest / start new) · `GET /chats` · `GET /chats/{id}/messages` · `POST /chats/{id}/messages` → SSE `meta`, `token`…, `sources`, `done` (or JSON with `stream=false`) |
+| Documents | `POST /documents` (multipart, 202, processed in the background) · `GET /documents` · `GET /documents/{id}` · `DELETE /documents/{id}` (developer) |
+| Rule books | `POST /rulebooks` · `GET /rulebooks` · `GET /rulebooks/{id}` (admin, developer) |
+| Admin (developer) | `/admin/orgs`, `/admin/orgs/{id}/owners`, `/admin/users`, `/admin/users/{id}/password`, `/admin/memberships/{user_id}`, `/admin/audit` |
+| Probes | `GET /health` · `GET /ready` (Postgres, Qdrant, models) |
+
+Example:
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/api/v1/auth/token -d 'username=user1&password=user1234' | jq -r .access_token)
+CHAT=$(curl -s -X POST localhost:8000/api/v1/chats -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"assistant":"legal"}' | jq -r .id)
+curl -N -X POST localhost:8000/api/v1/chats/$CHAT/messages -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"content":"What are the working hours?"}'
+```
 
 ---
 
 ## Testing
 
 ```bash
-python -m pytest                       # unit, services/authz (Postgres), ingestion (in-memory Qdrant), Streamlit AppTest
+python -m pytest                       # unit, services (Postgres), API, Streamlit AppTest (UI → in-process API), boundaries
 RUN_E2E=1 python -m pytest -m e2e -s   # real models + in-memory Qdrant + running Ollama + Postgres
 ```
-Database tests create a throwaway `kanun_mitra_test_*` database on `TEST_DATABASE_URL`, apply the Alembic migrations, and drop the database afterwards. They are skipped if Postgres is unreachable.
+Database tests create a throwaway `kanun_mitra_test_*` database on `TEST_DATABASE_URL`, apply the Alembic migrations, and drop the database afterwards. They are skipped if Postgres is unreachable. `tests/api/openapi_snapshot.json` pins the API contract; refresh it deliberately with `UPDATE_OPENAPI_SNAPSHOT=1 python -m pytest tests/api`.
 
 ## Roadmap
-[docs/FASTAPI_MIGRATION_PLAN.md](docs/FASTAPI_MIGRATION_PLAN.md) describes moving the models, Qdrant and LLM work into a FastAPI service with JWT auth, streamed answers and background ingestion, leaving Streamlit as a thin client.
+Phases 1–4 of [docs/FASTAPI_MIGRATION_PLAN.md](docs/FASTAPI_MIGRATION_PLAN.md) are done (FastAPI backend, streaming, background ingestion, thin Streamlit client). Next: a Redis-backed worker, rate limiting, Docker Compose, and a UI image without ML dependencies.
 
 ---
 

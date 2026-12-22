@@ -1,6 +1,6 @@
 # FastAPI backend + lighter Streamlit UI: migration plan
 
-Status: **proposal** (design only; nothing in this document is implemented yet).
+Status: **phases 1–4 implemented** (FastAPI backend, JWT + refresh tokens, streamed answers, background ingestion, Streamlit as a thin API client). Phases 5–6 are still proposals. Sections below keep the original design; notes marked *Implemented* describe what was built.
 Scope: move all heavy work out of the Streamlit process into a FastAPI service, keep Streamlit as a thin client, and remove the UI's main sources of slowness.
 
 ---
@@ -55,9 +55,7 @@ flowchart LR
 ### What carries over unchanged
 The service layer added in phase 2 was designed for this: `kanun_mitra/services/*` take a SQLAlchemy `Session` plus plain arguments, return dataclasses, and raise `ServiceError` subclasses. The RAG, retrieval and LLM modules have no Streamlit imports. The ingestion pipeline reports progress through a callback.
 
-Remaining Streamlit coupling to remove first:
-- `core/resources.py`: `st.cache_resource` / `st.error`. Replace with plain functions plus `functools.lru_cache`, and let the caller decide how to surface errors.
-- `ui/*` stays in Streamlit by design.
+*Implemented:* `core/resources.py` is framework-agnostic (thread-safe lazy singletons, `warm_up()` at API startup). The Streamlit side (`app.py`, `pages/`, `kanun_mitra/ui`) talks to the API only, through `ui/api_client.py`; `tests/test_boundaries.py` enforces both directions.
 
 ## 3. API design
 
@@ -70,18 +68,18 @@ Base path `/api/v1`. Every endpoint except login and health requires `Authorizat
 | | `POST /auth/refresh`, `POST /auth/logout` | – | Refresh-token rotation; logout revokes the refresh token |
 | | `GET /auth/me` | `users.get_user` + `authz.allowed_pages` | Drives client navigation |
 | chat | `GET /chats?assistant=&org_id=` | `chat.list_sessions` | |
-| | `POST /chats` | `chat.create_session` | `authz.can_query_org` for the org assistant |
-| | `GET /chats/{id}/messages?before=&limit=` | `chat.get_messages` | Cursor pagination (replaces "show earlier") |
+| | `POST /chats` `{assistant, organization_id, mode: latest\|new}` | `chat.get_or_create_latest_session` / `start_new_session` | Org scope checked in the service. *Implemented this way instead of a plain create* |
+| | `GET /chats/{id}/messages?last=` | `chat.get_messages` | `last=N` + `total` (cursor pagination is still open) |
 | | `POST /chats/{id}/messages` | `rag.graph.run_rag_with_graph` + `chat.add_message` | **SSE stream** of tokens, then a final event with sources/timings |
 | documents | `POST /documents` (multipart) | `authz.can_ingest`, `documents.register_document` | Returns `202 {document_id, job_id}` |
 | | `GET /documents?target=&org_id=` | `documents.list_documents` | Admins see owned orgs; developers see all |
-| | `GET /documents/{id}` | `documents.get_document` | Poll status, or subscribe via SSE `/documents/{id}/events` |
+| | `GET /documents/{id}` | `documents.get_document` | Poll status (*implemented*; SSE progress is phase 5) |
 | | `DELETE /documents/{id}` | `ingestion.delete_document` | Developer only |
-| rulebooks | `POST /rulebooks` | `rag.rule_generator` + `rulebooks.save_rule_book` | Long-running: a job, or SSE |
+| rulebooks | `POST /rulebooks` | `rag.rule_generator` + `rulebooks.save_rule_book` | *Implemented* synchronously in the threadpool (long timeout on the UI client); a job queue is phase 5 |
 | | `GET /rulebooks`, `GET /rulebooks/{id}` | `rulebooks.list_rule_books`, `get_rule_book` | |
 | admin (developer) | `/admin/orgs`, `/admin/orgs/{id}/owners` | `organizations.*` | CRUD plus owner add/remove |
 | | `/admin/users`, `/admin/users/{id}/role`, `/password`, `/active` | `users.*` | |
-| | `/admin/memberships/{user_id}` | `organizations.set_employee_org` | |
+| | `GET /admin/memberships`, `PUT /admin/memberships/{user_id}` | `organizations.set_employee_org` | |
 | | `GET /admin/audit?page=` | `audit.list_events` | |
 
 **Error mapping:** `ValidationError` → 422, `PermissionDenied` → 403, `NotFound` → 404, `Conflict` → 409, using one exception handler.
@@ -123,15 +121,15 @@ These help both today and after the split:
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
-| 0 (now) | Service layer, authz, Postgres, render limits, cached org lists | Done in `feature/postgres-multi-org` |
-| 1 | Decouple `core/resources.py` from Streamlit; add `@st.fragment` to chat and sidebar | No `streamlit` import under `kanun_mitra/` except `ui/` and `auth/` |
-| 2 | `api/` package: FastAPI app, lifespan resources, auth (JWT + refresh), health, `/auth/me`, read-only endpoints | OpenAPI schema; pytest with `httpx.AsyncClient` against a test DB |
-| 3 | Chat endpoints with SSE streaming; Streamlit chat pages switch to the API (behind an `API_BASE_URL` flag) | Same answers as the in-process path; first token under ~1.5 s with Gemini |
-| 4 | Document upload with BackgroundTasks, status polling; then rule-book endpoint | Ingestion no longer blocks the UI |
+| 0 | Service layer, authz, Postgres, render limits, cached org lists | ✅ Done (`feature/postgres-multi-org`) |
+| 1 | Decouple `core/resources.py` from Streamlit; fragments where they help | ✅ Done: no `streamlit` import outside `kanun_mitra/ui` (boundary test); fragments for upload status and dashboard tabs |
+| 2 | `api/` package: FastAPI app, lifespan resources, auth (JWT + refresh), health, `/me`, read endpoints | ✅ Done: OpenAPI snapshot test; API tests with `TestClient` against the throwaway DB |
+| 3 | Chat endpoints with SSE streaming; Streamlit chat pages switch to the API | ✅ Done. The UI calls the API **only** (no `API_BASE_URL` fallback flag, by decision); parity test between the blocking and streaming paths |
+| 4 | Document upload with BackgroundTasks, status polling; rule-book and admin endpoints | ✅ Done: uploads return 202; the dashboard and rule generator use the API |
 | 5 | arq + Redis worker; SSE progress; rate limiting; Docker Compose (api, worker, ui, postgres, qdrant, redis, ollama) | Multi-instance deploy works; load test of 20 concurrent chats |
-| 6 | Remove the in-process path from Streamlit; Streamlit has no ML dependencies | UI image under 300 MB; UI cold start under 2 s |
+| 6 | Separate UI requirements/image without ML dependencies (the code path is already API-only) | UI image under 300 MB; UI cold start under 2 s |
 
-Each phase ships on its own and keeps the app working. The `API_BASE_URL` flag allows per-page cutover and quick rollback.
+Each phase ships on its own and keeps the app working. (The per-page `API_BASE_URL` cutover flag was dropped: the UI moved to the API in one step, covered by the API-backed AppTest suite.)
 
 ## 6. Risks and mitigations
 
